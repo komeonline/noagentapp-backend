@@ -49,6 +49,11 @@ const tinyPng = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString(
     assert.ok(adminHtml.includes("sessionStorage.removeItem('noagent_admin_token')"), 'clear removes session token too');
     assert.ok(adminHtml.includes('if(token())load();'), 'saved token auto-connects on load');
     assert.ok(adminHtml.includes('/api/admin/listings?status=pending'));
+    assert.ok(adminHtml.includes('All listings'), 'admin page has all listings section');
+    assert.ok(adminHtml.includes("api('/api/admin/listings')"), 'admin page loads all listings');
+    assert.ok(adminHtml.includes('Delete listing'), 'admin page has delete buttons');
+    assert.ok(adminHtml.includes('Delete this listing permanently?'), 'admin delete asks confirm');
+    assert.ok(adminHtml.includes("api('/api/admin/listings/'+id,{method:'DELETE'})"), 'admin delete calls endpoint');
     assert.ok(adminHtml.includes('/api/admin/verifications?status=pending'));
     assert.ok(adminHtml.includes('/api/admin/reports'));
     assert.ok(adminHtml.includes('X-Admin-Token'));
@@ -168,11 +173,43 @@ const tinyPng = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString(
     assert.strictEqual(r.json.reports.length, 1);
     console.log('ok reports');
 
+    // Admin can delete pending and approved listings; endpoint requires admin token.
+    r = await call('POST', '/api/listings', { area: 'Ajegunle', type: '1 bedroom', rent: 400000,
+      description: 'Pending to delete' }, auth);
+    assert.strictEqual(r.status, 201);
+    const pendingDeleteId = r.json.listing.id;
+    r = await call('DELETE', `/api/admin/listings/${pendingDeleteId}`, undefined, {});
+    assert.strictEqual(r.status, 401, 'admin delete requires token');
+    r = await call('DELETE', `/api/admin/listings/${pendingDeleteId}`, undefined, admin);
+    assert.strictEqual(r.status, 200, 'admin deletes pending listing');
+    r = await call('GET', `/api/listings/${pendingDeleteId}`, undefined, auth);
+    assert.strictEqual(r.status, 404);
+    r = await call('POST', '/api/listings', { area: 'Amukoko', type: '2 bedroom', rent: 700000,
+      description: 'Approved to delete' }, auth);
+    const approvedDeleteId = r.json.listing.id;
+    r = await call('POST', `/api/admin/listings/${approvedDeleteId}/approve`, {}, admin);
+    assert.strictEqual(r.json.listing.status, 'approved');
+    r = await call('GET', '/api/admin/listings', undefined, admin);
+    assert.ok(r.json.listings.some(l => l.id === approvedDeleteId && l.status === 'approved'),
+      'all listings includes approved');
+    r = await call('DELETE', `/api/admin/listings/${approvedDeleteId}`, undefined, admin);
+    assert.strictEqual(r.status, 200, 'admin deletes approved listing');
+    r = await call('GET', `/api/listings/${approvedDeleteId}`, undefined, auth);
+    assert.strictEqual(r.status, 404);
+    r = await call('DELETE', '/api/admin/listings/999999', undefined, admin);
+    assert.strictEqual(r.status, 404);
+    console.log('ok admin delete pending+approved');
+
+    // Another user cannot delete someone else's listing; owner can.
+    r = await call('POST', '/api/auth/register', { name: 'Other', phone: '+2348022222222', password: 'secret123' });
+    const otherAuth = { Authorization: `Bearer ${r.json.token}` };
+    r = await call('DELETE', `/api/listings/${lid}`, undefined, otherAuth);
+    assert.strictEqual(r.status, 403, 'non-owner cannot delete');
     r = await call('DELETE', `/api/listings/${lid}`, undefined, auth);
     assert.strictEqual(r.status, 200);
     r = await call('GET', `/api/listings/${lid}`, undefined, auth);
     assert.strictEqual(r.status, 404);
-    console.log('ok delete');
+    console.log('ok owner delete');
 
     srv.kill();
     await new Promise(r2 => setTimeout(r2, 300));

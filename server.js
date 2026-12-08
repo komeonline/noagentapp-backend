@@ -177,7 +177,7 @@ input{flex:1;min-width:220px;padding:12px;border:1px solid #b9c4b8;border-radius
 input[type=checkbox]{flex:none;min-width:0;width:20px;height:20px;padding:0;accent-color:#14532d}
 .remember{display:flex;gap:8px;align-items:center;margin-top:12px;cursor:pointer}
 button{padding:10px 16px;border:0;border-radius:10px;background:#14532d;color:#fff;font-weight:650;cursor:pointer}
-button.reject{background:#9b2226}button.secondary{background:#e8eee7;color:#17351f}button:disabled{opacity:.55}
+button.reject,button.delete{background:#9b2226}button.secondary{background:#e8eee7;color:#17351f}button:disabled{opacity:.55}
 .meta{line-height:1.55;overflow-wrap:anywhere}.actions{display:flex;gap:10px;margin-top:14px;flex-wrap:wrap}
 a{color:#14532d;font-weight:650}.badge{display:inline-block;background:#e8eee7;border-radius:999px;padding:2px 9px;font-size:13px}
 </style></head><body><main>
@@ -190,6 +190,7 @@ a{color:#14532d;font-weight:650}.badge{display:inline-block;background:#e8eee7;b
 <label class="remember" for="remember"><input id="remember" type="checkbox">Remember me on this device</label>
 <p id="status" class="muted" role="status"></p></section>
 <h2>Pending listings <span id="listing-count" class="badge">0</span></h2><div id="listings"></div>
+<h2>All listings <span id="all-listing-count" class="badge">0</span></h2><div id="all-listings"></div>
 <h2>Pending verifications <span id="verification-count" class="badge">0</span></h2><div id="verifications"></div>
 <h2>Open reports <span id="report-count" class="badge">0</span></h2><div id="reports"></div>
 </main><script>
@@ -222,16 +223,26 @@ function mediaLinks(items){
 }
 function actionButtons(kind,id){
   return '<div class="actions"><button data-action="approve" data-kind="'+kind+'" data-id="'+id+'">Approve</button>'+
-  '<button class="reject" data-action="reject" data-kind="'+kind+'" data-id="'+id+'">Reject</button></div>';
+  '<button class="reject" data-action="reject" data-kind="'+kind+'" data-id="'+id+'">Reject</button>'+
+  (kind==='listings'?'<button class="delete" data-action="delete" data-kind="listings" data-id="'+id+'">Delete listing</button>':'')+'</div>';
+}
+function listingCard(l,actions){
+  return '<article class="card"><strong>#'+l.id+' · '+esc(l.type)+' · '+esc(l.area)+'</strong> <span class="badge">'+esc(l.status)+(l.verified?' · verified':'')+'</span>'+
+  '<div class="meta">Rent: '+money(l.rent)+'<br>Furnished: '+esc(l.furnished)+'<br>Owner: '+esc(l.ownerName)+
+  '<br>Phone: '+esc(l.phone)+'<br>Description: '+esc(l.description)+
+  (l.related?'<br>Related links/info: '+esc(l.related):'')+'<br>Media:<br>'+mediaLinks(l.media)+
+  '<br><span class="muted">Submitted '+esc(l.createdAt)+'</span></div>'+actions+'</article>';
+}
+function renderAllListings(items){
+  document.getElementById('all-listing-count').textContent=items.length;
+  document.getElementById('all-listings').innerHTML=items.length?items.map(function(l){
+    return listingCard(l,'<div class="actions"><button class="delete" data-action="delete" data-kind="listings" data-id="'+l.id+'">Delete listing</button></div>');
+  }).join(''):'<p class="muted">No listings.</p>';
 }
 function renderListings(items){
   document.getElementById('listing-count').textContent=items.length;
   document.getElementById('listings').innerHTML=items.length?items.map(function(l){
-    return '<article class="card"><strong>#'+l.id+' · '+esc(l.type)+' · '+esc(l.area)+'</strong>'+
-    '<div class="meta">Rent: '+money(l.rent)+'<br>Furnished: '+esc(l.furnished)+'<br>Owner: '+esc(l.ownerName)+
-    '<br>Phone: '+esc(l.phone)+'<br>Description: '+esc(l.description)+
-    (l.related?'<br>Related links/info: '+esc(l.related):'')+'<br>Media:<br>'+mediaLinks(l.media)+
-    '<br><span class="muted">Submitted '+esc(l.createdAt)+'</span></div>'+actionButtons('listings',l.id)+'</article>';
+    return listingCard(l,actionButtons('listings',l.id));
   }).join(''):'<p class="muted">No pending listings.</p>';
 }
 function renderVerifications(items){
@@ -262,9 +273,10 @@ async function load(){
     var results=await Promise.all([
       api('/api/admin/listings?status=pending'),
       api('/api/admin/verifications?status=pending'),
-      api('/api/admin/reports')
+      api('/api/admin/reports'),
+      api('/api/admin/listings')
     ]);
-    renderListings(results[0].listings||[]);renderVerifications(results[1].verifications||[]);renderReports(results[2].reports||[]);
+    renderListings(results[0].listings||[]);renderVerifications(results[1].verifications||[]);renderReports(results[2].reports||[]);renderAllListings(results[3].listings||[]);
     setStatus('Connected. Pending items loaded.','ok');
   }catch(e){setStatus(e.message,'err');}
 }
@@ -278,17 +290,20 @@ rememberInput.addEventListener('change',function(){
 document.getElementById('clear').addEventListener('click',function(){
   localStorage.removeItem('noagent_admin_token');sessionStorage.removeItem('noagent_admin_token');
   tokenInput.value='';rememberInput.checked=false;
-  renderListings([]);renderVerifications([]);renderReports([]);setStatus('Token cleared from this device.');
+  renderListings([]);renderAllListings([]);renderVerifications([]);renderReports([]);setStatus('Token cleared from this device.');
 });
 document.addEventListener('click',async function(e){
   var media=e.target.closest('[data-media]');
   if(media){e.preventDefault();viewMedia(media.dataset.media);return;}
   var btn=e.target.closest('[data-action]');if(!btn)return;
   var action=btn.dataset.action,kind=btn.dataset.kind,id=btn.dataset.id;
-  if(!confirm(action==='approve'?'Approve this item?':'Reject this item?'))return;
-  btn.disabled=true;setStatus('Saving…');
+  if(action==='delete'){
+    if(!confirm('Delete this listing permanently? This cannot be undone.'))return;
+  }else if(!confirm(action==='approve'?'Approve this item?':'Reject this item?'))return;
+  btn.disabled=true;setStatus(action==='delete'?'Deleting…':'Saving…');
   try{
-    await api('/api/admin/'+kind+'/'+id+'/'+action,{method:'POST',body:'{}'});
+    if(action==='delete')await api('/api/admin/listings/'+id,{method:'DELETE'});
+    else await api('/api/admin/'+kind+'/'+id+'/'+action,{method:'POST',body:'{}'});
     setStatus('Saved.','ok');await load();
   }catch(err){btn.disabled=false;setStatus(err.message,'err');}
 });
@@ -298,6 +313,16 @@ if(token())load();
 const getListing = id => db.prepare('SELECT * FROM listings WHERE id=?').get(id);
 const canSeeListing = (req, row) => row && (row.status === 'approved' || isAdmin(req) ||
   (authUser(req) && authUser(req).id === row.owner_id));
+
+function deleteListing(id) {
+  const media = db.prepare('SELECT file_path FROM media WHERE listing_id=?').all(id);
+  db.prepare('DELETE FROM media WHERE listing_id=?').run(id);
+  db.prepare('DELETE FROM inspections WHERE listing_id=?').run(id);
+  db.prepare('DELETE FROM reports WHERE listing_id=?').run(id);
+  db.prepare('UPDATE verifications SET listing_id=NULL WHERE listing_id=?').run(id);
+  db.prepare('DELETE FROM listings WHERE id=?').run(id);
+  for (const m of media) { try { fs.unlinkSync(m.file_path); } catch {} }
+}
 
 // ---- routes ----
 async function handle(req, res) {
@@ -476,6 +501,13 @@ async function handle(req, res) {
     if (p === '/api/admin/reports' && req.method === 'GET') {
       return send(res, 200, { reports: db.prepare('SELECT * FROM reports ORDER BY id DESC').all() });
     }
+    const dm = p.match(/^\/api\/admin\/listings\/(\d+)$/);
+    if (dm && req.method === 'DELETE') {
+      const id = Number(dm[1]);
+      if (!getListing(id)) return err(res, 404, 'listing not found');
+      deleteListing(id);
+      return send(res, 200, { deleted: id });
+    }
     const m = p.match(/^\/api\/admin\/(listings|verifications)\/(\d+)\/(approve|reject)$/);
     if (m && req.method === 'POST') {
       const [, kind, idS, action] = m; const id = Number(idS);
@@ -509,11 +541,7 @@ async function handle(req, res) {
       if (!row) return err(res, 404, 'listing not found');
       if (!isAdmin(req) && (!u || u.id !== row.owner_id)) return err(res, 403, 'not your listing');
       if (req.method === 'DELETE') {
-        db.prepare('DELETE FROM media WHERE listing_id=?').run(id);
-        db.prepare('DELETE FROM inspections WHERE listing_id=?').run(id);
-        db.prepare('DELETE FROM reports WHERE listing_id=?').run(id);
-        db.prepare('UPDATE verifications SET listing_id=NULL WHERE listing_id=?').run(id);
-        db.prepare('DELETE FROM listings WHERE id=?').run(id);
+        deleteListing(id);
         return send(res, 200, { deleted: id });
       }
       const b = await readBody(req);
