@@ -127,12 +127,15 @@ function issueToken(userId) {
   db.prepare('INSERT INTO sessions(token_hash,user_id,created_at) VALUES(?,?,?)').run(sha256(token), userId, now());
   return token;
 }
-function publicListing(row) {
+function publicListing(row, req = null) {
   if (!row) return null;
+  const viewer = req ? authUser(req) : null;
+  const contactVisible = (row.status === 'approved' && !!row.verified) ||
+    (req && isAdmin(req)) || (viewer && viewer.id === row.owner_id);
   const media = db.prepare('SELECT id,kind,filename,mime,size FROM media WHERE listing_id=? AND private=0 ORDER BY id').all(row.id)
     .map(m => ({ ...m, url: `/api/media/${m.id}`, isMain: m.id === row.main_media_id }));
   return { id: row.id, mainMediaId: row.main_media_id || null, ownerId: row.owner_id, area: row.area, type: row.type, rent: row.rent,
-    furnished: row.furnished, description: row.description, phone: row.phone, ownerName: row.owner_name,
+    furnished: row.furnished, description: row.description, phone: contactVisible ? row.phone : null, ownerName: row.owner_name,
     related: row.related, status: row.status, verified: !!row.verified, sample: !!row.sample,
     fees: { agent: 0, inspection: 0, agreement: 0 }, totalMoveIn: row.rent,
     media, createdAt: row.created_at, updatedAt: row.updated_at };
@@ -358,7 +361,7 @@ async function handle(req, res) {
       const like = `%${q.get('q')}%`; args.push(like, like, like); }
     const rows = db.prepare(`SELECT * FROM listings ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
       ORDER BY id DESC LIMIT 200`).all(...args);
-    return send(res, 200, { listings: rows.map(publicListing) });
+    return send(res, 200, { listings: rows.map(row => publicListing(row, req)) });
   }
   if (p === '/api/listings' && req.method === 'POST') {
     const u = authUser(req); if (!u) return err(res, 401, 'login required');
@@ -381,7 +384,7 @@ async function handle(req, res) {
     if (Number.isInteger(idx) && savedMedia[idx] && savedMedia[idx].kind === 'photo') mainMedia = savedMedia[idx];
     if (!mainMedia) mainMedia = savedMedia.find(m => m.kind === 'photo') || null;
     if (mainMedia) db.prepare('UPDATE listings SET main_media_id=? WHERE id=?').run(mainMedia.id, id);
-    return send(res, 201, { listing: publicListing(getListing(id)) });
+    return send(res, 201, { listing: publicListing(getListing(id), req) });
   }
 
   // Media download
@@ -462,7 +465,7 @@ async function handle(req, res) {
       const st = q.get('status');
       const rows = st ? db.prepare('SELECT * FROM listings WHERE status=? ORDER BY id DESC').all(st)
                       : db.prepare('SELECT * FROM listings ORDER BY id DESC').all();
-      return send(res, 200, { listings: rows.map(publicListing) });
+      return send(res, 200, { listings: rows.map(row => publicListing(row, req)) });
     }
     if (p === '/api/admin/verifications' && req.method === 'GET') {
       const st = q.get('status');
@@ -480,7 +483,7 @@ async function handle(req, res) {
       if (kind === 'listings') {
         if (!getListing(id)) return err(res, 404, 'listing not found');
         db.prepare('UPDATE listings SET status=?, updated_at=? WHERE id=?').run(status, now(), id);
-        return send(res, 200, { listing: publicListing(getListing(id)) });
+        return send(res, 200, { listing: publicListing(getListing(id), req) });
       }
       const v = db.prepare('SELECT * FROM verifications WHERE id=?').get(id);
       if (!v) return err(res, 404, 'verification not found');
@@ -499,7 +502,7 @@ async function handle(req, res) {
     const row = getListing(id);
     if (!sub && req.method === 'GET') {
       if (!canSeeListing(req, row)) return err(res, 404, 'listing not found');
-      return send(res, 200, { listing: publicListing(row) });
+      return send(res, 200, { listing: publicListing(row, req) });
     }
     if (!sub && (req.method === 'PATCH' || req.method === 'DELETE')) {
       const u = authUser(req);
@@ -525,7 +528,7 @@ async function handle(req, res) {
         if (!m || m.kind !== 'photo') return err(res, 400, 'mainMediaId must be a photo of this listing');
         db.prepare('UPDATE listings SET main_media_id=?, updated_at=? WHERE id=?').run(m.id, now(), id);
       }
-      return send(res, 200, { listing: publicListing(getListing(id)) });
+      return send(res, 200, { listing: publicListing(getListing(id), req) });
     }
     if (sub === 'media' && req.method === 'POST') {
       const u = authUser(req);
