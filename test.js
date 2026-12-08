@@ -52,7 +52,8 @@ const tinyPng = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString(
     assert.ok(adminHtml.includes('All listings'), 'admin page has all listings section');
     assert.ok(adminHtml.includes("api('/api/admin/listings')"), 'admin page loads all listings');
     assert.ok(adminHtml.includes('Delete listing'), 'admin page has delete buttons');
-    assert.ok(adminHtml.includes('Delete this listing permanently?'), 'admin delete asks confirm');
+    assert.ok(adminHtml.includes('archived: hidden from the public'), 'admin delete asks archive confirm');
+    assert.ok(adminHtml.includes('Removal requested'), 'admin page shows removal requests');
     assert.ok(adminHtml.includes("api('/api/admin/listings/'+id,{method:'DELETE'})"), 'admin delete calls endpoint');
     assert.ok(adminHtml.includes('/api/admin/verifications?status=pending'));
     assert.ok(adminHtml.includes('/api/admin/reports'));
@@ -197,15 +198,31 @@ const tinyPng = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString(
 
     // Admin can delete pending and approved listings; endpoint requires admin token.
     r = await call('POST', '/api/listings', { area: 'Ajegunle', type: '1 bedroom', rent: 400000,
-      description: 'Pending to delete' }, auth);
+      description: 'Pending to delete', media: [
+        { kind: 'photo', filename: 'evidence.png', mime: 'image/png', dataBase64: tinyPng }] }, auth);
     assert.strictEqual(r.status, 201);
     const pendingDeleteId = r.json.listing.id;
     r = await call('DELETE', `/api/admin/listings/${pendingDeleteId}`, undefined, {});
     assert.strictEqual(r.status, 401, 'admin delete requires token');
     r = await call('DELETE', `/api/admin/listings/${pendingDeleteId}`, undefined, admin);
     assert.strictEqual(r.status, 200, 'admin deletes pending listing');
+    assert.strictEqual(r.json.archived, true, 'admin delete archives, not erases');
+    assert.strictEqual(r.json.listing.status, 'deleted');
     r = await call('GET', `/api/listings/${pendingDeleteId}`, undefined, auth);
-    assert.strictEqual(r.status, 404);
+    assert.strictEqual(r.status, 404, 'archived listing hidden from owner');
+    r = await call('GET', '/api/listings', undefined, auth);
+    assert.ok(!r.json.listings.some(l => l.id === pendingDeleteId), 'archived listing hidden from public');
+    r = await call('GET', '/api/listings?mine=1', undefined, auth);
+    assert.ok(!r.json.listings.some(l => l.id === pendingDeleteId), 'archived listing excluded from mine');
+    r = await call('GET', '/api/admin/listings', undefined, admin);
+    const archived = r.json.listings.find(l => l.id === pendingDeleteId);
+    assert.ok(archived && archived.status === 'deleted', 'admin still sees archived record');
+    assert.strictEqual(archived.media.length, 1, 'archived media record kept as evidence');
+    assert.ok(archived.deletedAt, 'archived record has deletedAt');
+    mr = await fetch(`${BASE}/api/media/${archived.media[0].id}`);
+    assert.strictEqual(mr.status, 403, 'archived media hidden from public');
+    mr = await fetch(`${BASE}/api/media/${archived.media[0].id}`, { headers: admin });
+    assert.strictEqual(mr.status, 200, 'admin can still open archived media');
     r = await call('POST', '/api/listings', { area: 'Amukoko', type: '2 bedroom', rent: 700000,
       description: 'Approved to delete' }, auth);
     const approvedDeleteId = r.json.listing.id;
@@ -218,20 +235,50 @@ const tinyPng = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString(
     assert.strictEqual(r.status, 200, 'admin deletes approved listing');
     r = await call('GET', `/api/listings/${approvedDeleteId}`, undefined, auth);
     assert.strictEqual(r.status, 404);
+    r = await call('GET', '/api/admin/listings?status=deleted', undefined, admin);
+    assert.ok(r.json.listings.some(l => l.id === approvedDeleteId), 'deleted filter shows archive');
     r = await call('DELETE', '/api/admin/listings/999999', undefined, admin);
     assert.strictEqual(r.status, 404);
-    console.log('ok admin delete pending+approved');
+    console.log('ok admin delete archives pending+approved');
 
-    // Another user cannot delete someone else's listing; owner can.
+    // Delete is admin-only: owner and others get 403, listing survives.
     r = await call('POST', '/api/auth/register', { name: 'Other', phone: '+2348022222222', password: 'secret123' });
     const otherAuth = { Authorization: `Bearer ${r.json.token}` };
     r = await call('DELETE', `/api/listings/${lid}`, undefined, otherAuth);
     assert.strictEqual(r.status, 403, 'non-owner cannot delete');
     r = await call('DELETE', `/api/listings/${lid}`, undefined, auth);
-    assert.strictEqual(r.status, 200);
+    assert.strictEqual(r.status, 403, 'owner cannot delete own listing');
+    assert.match(r.json.error, /only an admin can delete/);
+    r = await call('DELETE', `/api/listings/${lid}`);
+    assert.strictEqual(r.status, 403, 'unauthenticated cannot delete');
     r = await call('GET', `/api/listings/${lid}`, undefined, auth);
-    assert.strictEqual(r.status, 404);
-    console.log('ok owner delete');
+    assert.strictEqual(r.status, 200, 'listing survives owner delete attempt');
+    console.log('ok owner delete blocked 403');
+
+    // Landlord can request removal (admin reviews) and mark rented (hidden, kept).
+    r = await call('POST', `/api/listings/${lid}/removal-request`, { action: 'removal' }, otherAuth);
+    assert.strictEqual(r.status, 403, 'non-owner cannot request removal');
+    r = await call('POST', `/api/listings/${lid}/removal-request`, { action: 'removal' }, auth);
+    assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+    assert.strictEqual(r.json.listing.removalRequested, true);
+    assert.strictEqual(r.json.listing.status, 'approved', 'removal request alone does not hide/delete');
+    r = await call('GET', '/api/admin/listings', undefined, admin);
+    assert.strictEqual(r.json.listings.find(l => l.id === lid).removalRequested, true,
+      'admin sees removal request');
+    r = await call('POST', `/api/listings/${lid}/removal-request`, { action: 'bogus' }, auth);
+    assert.strictEqual(r.status, 400);
+    r = await call('POST', `/api/listings/${lid}/removal-request`, { action: 'rented' }, auth);
+    assert.strictEqual(r.status, 200);
+    assert.strictEqual(r.json.listing.status, 'rented');
+    r = await call('GET', '/api/listings');
+    assert.ok(!r.json.listings.some(l => l.id === lid), 'rented listing hidden from public');
+    r = await call('GET', `/api/listings/${lid}`, undefined, auth);
+    assert.strictEqual(r.status, 200, 'rented record kept for owner');
+    assert.strictEqual(r.json.listing.status, 'rented');
+    r = await call('GET', '/api/admin/listings', undefined, admin);
+    assert.ok(r.json.listings.some(l => l.id === lid && l.status === 'rented'),
+      'rented record kept for admin');
+    console.log('ok landlord removal request + mark rented');
 
     srv.kill();
     await new Promise(r2 => setTimeout(r2, 300));

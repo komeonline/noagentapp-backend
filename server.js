@@ -56,8 +56,12 @@ CREATE TABLE IF NOT EXISTS reports(
 `);
 
 // migration: main (hero) photo selection
-if (!db.prepare('PRAGMA table_info(listings)').all().some(c => c.name === 'main_media_id')) {
-  db.exec('ALTER TABLE listings ADD COLUMN main_media_id INTEGER');
+{
+  const cols = db.prepare('PRAGMA table_info(listings)').all().map(c => c.name);
+  if (!cols.includes('main_media_id')) db.exec('ALTER TABLE listings ADD COLUMN main_media_id INTEGER');
+  if (!cols.includes('removal_requested_at')) db.exec('ALTER TABLE listings ADD COLUMN removal_requested_at TEXT');
+  if (!cols.includes('removal_reason')) db.exec("ALTER TABLE listings ADD COLUMN removal_reason TEXT NOT NULL DEFAULT ''");
+  if (!cols.includes('deleted_at')) db.exec('ALTER TABLE listings ADD COLUMN deleted_at TEXT');
 }
 const now = () => new Date().toISOString();
 const sha256 = s => crypto.createHash('sha256').update(String(s)).digest('hex');
@@ -137,11 +141,12 @@ function publicListing(row, req = null) {
   return { id: row.id, mainMediaId: row.main_media_id || null, ownerId: row.owner_id, area: row.area, type: row.type, rent: row.rent,
     furnished: row.furnished, description: row.description, phone: contactVisible ? row.phone : null, ownerName: row.owner_name,
     related: row.related, status: row.status, verified: !!row.verified, sample: !!row.sample,
+    removalRequested: !!row.removal_requested_at, removalReason: row.removal_reason || '', deletedAt: row.deleted_at || null,
     fees: { agent: 0, inspection: 0, agreement: 0 }, totalMoveIn: row.rent,
     media, createdAt: row.created_at, updatedAt: row.updated_at };
 }
 function latestListingForOwner(userId) {
-  return db.prepare(`SELECT * FROM listings WHERE owner_id=? AND sample=0
+  return db.prepare(`SELECT * FROM listings WHERE owner_id=? AND sample=0 AND status!='deleted'
     ORDER BY (status IN ('pending','approved')) DESC, verified ASC, id DESC LIMIT 1`).get(userId) || null;
 }
 function publicVerification(row) { // NEVER includes full NIN or its hash
@@ -235,6 +240,7 @@ function actionButtons(kind,id){
 function listingCard(l,actions){
   return '<article class="card"><strong>#'+l.id+' · '+esc(l.type)+' · '+esc(l.area)+'</strong> <span class="badge">'+esc(l.status)+(l.verified?' · verified':'')+'</span>'+
   '<div class="meta">Rent: '+money(l.rent)+'<br>Furnished: '+esc(l.furnished)+'<br>Owner: '+esc(l.ownerName)+
+    (l.removalRequested?'<br><strong>Removal requested</strong>'+(l.removalReason?' ('+esc(l.removalReason)+')':''):'')+
   '<br>Phone: '+esc(l.phone)+'<br>Description: '+esc(l.description)+
   (l.related?'<br>Related links/info: '+esc(l.related):'')+'<br>Media:<br>'+mediaLinks(l.media)+
   '<br><span class="muted">Submitted '+esc(l.createdAt)+'</span></div>'+actions+'</article>';
@@ -304,9 +310,9 @@ document.addEventListener('click',async function(e){
   var btn=e.target.closest('[data-action]');if(!btn)return;
   var action=btn.dataset.action,kind=btn.dataset.kind,id=btn.dataset.id;
   if(action==='delete'){
-    if(!confirm('Delete this listing permanently? This cannot be undone.'))return;
+    if(!confirm('Delete this listing? It will be archived: hidden from the public, but the record is kept for admin.'))return;
   }else if(!confirm(action==='approve'?'Approve this item?':'Reject this item?'))return;
-  btn.disabled=true;setStatus(action==='delete'?'Deleting…':'Saving…');
+  btn.disabled=true;setStatus(action==='delete'?'Archiving…':'Saving…');
   try{
     if(action==='delete')await api('/api/admin/listings/'+id,{method:'DELETE'});
     else await api('/api/admin/'+kind+'/'+id+'/'+action,{method:'POST',body:'{}'});
@@ -317,17 +323,16 @@ if(token())load();
 </script></body></html>`;
 
 const getListing = id => db.prepare('SELECT * FROM listings WHERE id=?').get(id);
-const canSeeListing = (req, row) => row && (row.status === 'approved' || isAdmin(req) ||
-  (authUser(req) && authUser(req).id === row.owner_id));
+const canSeeListing = (req, row) => row && (isAdmin(req) ||
+  (row.status !== 'deleted' && (row.status === 'approved' ||
+    (authUser(req) && authUser(req).id === row.owner_id))));
 
-function deleteListing(id) {
-  const media = db.prepare('SELECT file_path FROM media WHERE listing_id=?').all(id);
-  db.prepare('DELETE FROM media WHERE listing_id=?').run(id);
-  db.prepare('DELETE FROM inspections WHERE listing_id=?').run(id);
-  db.prepare('DELETE FROM reports WHERE listing_id=?').run(id);
-  db.prepare('UPDATE verifications SET listing_id=NULL WHERE listing_id=?').run(id);
-  db.prepare('DELETE FROM listings WHERE id=?').run(id);
-  for (const m of media) { try { fs.unlinkSync(m.file_path); } catch {} }
+// Admin delete is a soft delete: archive the record (hidden from public and
+// owner) but keep listing, media, inspections, reports and verification
+// links as evidence. Only an admin can do this.
+function archiveListing(id) {
+  db.prepare("UPDATE listings SET status='deleted', deleted_at=?, updated_at=? WHERE id=?")
+    .run(now(), now(), id);
 }
 
 // ---- routes ----
@@ -348,7 +353,7 @@ async function handle(req, res) {
 
   if (p === '/' || p === '/health') {
     return send(res, 200, { ok: true, service: 'noagentapp-backend', time: now(),
-      listings: db.prepare('SELECT COUNT(*) c FROM listings').get().c });
+      listings: db.prepare("SELECT COUNT(*) c FROM listings WHERE status!='deleted'").get().c });
   }
 
   // Auth
@@ -379,6 +384,7 @@ async function handle(req, res) {
     if (q.get('mine') === '1') {
       const u = authUser(req); if (!u) return err(res, 401, 'login required');
       where.push('owner_id=?'); args.push(u.id);
+      where.push("status!='deleted'");
     } else if (isAdmin(req) && q.get('status')) {
       where.push('status=?'); args.push(q.get('status'));
     } else if (isAdmin(req) && q.get('all') === '1') { /* all */ }
@@ -511,16 +517,19 @@ async function handle(req, res) {
     const dm = p.match(/^\/api\/admin\/listings\/(\d+)$/);
     if (dm && req.method === 'DELETE') {
       const id = Number(dm[1]);
-      if (!getListing(id)) return err(res, 404, 'listing not found');
-      deleteListing(id);
-      return send(res, 200, { deleted: id });
+      const row = getListing(id);
+      if (!row) return err(res, 404, 'listing not found');
+      archiveListing(id);
+      return send(res, 200, { deleted: id, archived: true, listing: publicListing(getListing(id), req) });
     }
     const m = p.match(/^\/api\/admin\/(listings|verifications)\/(\d+)\/(approve|reject)$/);
     if (m && req.method === 'POST') {
       const [, kind, idS, action] = m; const id = Number(idS);
       const status = action === 'approve' ? 'approved' : 'rejected';
       if (kind === 'listings') {
-        if (!getListing(id)) return err(res, 404, 'listing not found');
+        const existing = getListing(id);
+        if (!existing) return err(res, 404, 'listing not found');
+        if (existing.status === 'deleted') return err(res, 409, 'listing is archived/deleted');
         db.prepare('UPDATE listings SET status=?, updated_at=? WHERE id=?').run(status, now(), id);
         return send(res, 200, { listing: publicListing(getListing(id), req) });
       }
@@ -537,7 +546,7 @@ async function handle(req, res) {
   }
 
   // Listing by id + sub-resources
-  const lm = p.match(/^\/api\/listings\/(\d+)(\/(media|inspections|reports))?$/);
+  const lm = p.match(/^\/api\/listings\/(\d+)(\/(media|inspections|reports|removal-request))?$/);
   if (lm) {
     const id = Number(lm[1]), sub = lm[3];
     const row = getListing(id);
@@ -545,14 +554,31 @@ async function handle(req, res) {
       if (!canSeeListing(req, row)) return err(res, 404, 'listing not found');
       return send(res, 200, { listing: publicListing(row, req) });
     }
-    if (!sub && (req.method === 'PATCH' || req.method === 'DELETE')) {
-      const u = authUser(req);
+    if (!sub && req.method === 'DELETE') {
+      // Delete is an admin-only privilege (evidence/fraud protection).
+      // Landlords may mark rented or request removal instead.
       if (!row) return err(res, 404, 'listing not found');
+      return err(res, 403, 'only an admin can delete a listing; mark it rented or request removal instead');
+    }
+    if (sub === 'removal-request' && req.method === 'POST') {
+      const u = authUser(req);
+      if (!row || row.status === 'deleted') return err(res, 404, 'listing not found');
+      if (!u || u.id !== row.owner_id) return err(res, 403, 'not your listing');
+      const b = await readBody(req);
+      const action = String(b.action || 'removal');
+      if (action === 'rented') {
+        db.prepare("UPDATE listings SET status='rented', removal_requested_at=?, removal_reason='rented', updated_at=? WHERE id=?")
+          .run(now(), now(), id);
+      } else if (action === 'removal') {
+        db.prepare("UPDATE listings SET removal_requested_at=?, removal_reason=?, updated_at=? WHERE id=?")
+          .run(now(), String(b.reason || 'removal').slice(0, 200), now(), id);
+      } else return err(res, 400, "action must be 'rented' or 'removal'");
+      return send(res, 200, { listing: publicListing(getListing(id), req) });
+    }
+    if (!sub && req.method === 'PATCH') {
+      const u = authUser(req);
+      if (!row || row.status === 'deleted') return err(res, 404, 'listing not found');
       if (!isAdmin(req) && (!u || u.id !== row.owner_id)) return err(res, 403, 'not your listing');
-      if (req.method === 'DELETE') {
-        deleteListing(id);
-        return send(res, 200, { deleted: id });
-      }
       const b = await readBody(req);
       const fields = { area: 'area', type: 'type', rent: 'rent', furnished: 'furnished',
         description: 'description', phone: 'phone', related: 'related' };
@@ -569,7 +595,7 @@ async function handle(req, res) {
     }
     if (sub === 'media' && req.method === 'POST') {
       const u = authUser(req);
-      if (!row) return err(res, 404, 'listing not found');
+      if (!row || row.status === 'deleted') return err(res, 404, 'listing not found');
       if (!isAdmin(req) && (!u || u.id !== row.owner_id)) return err(res, 403, 'not your listing');
       const b = await readBody(req);
       try {
