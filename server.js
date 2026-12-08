@@ -167,25 +167,30 @@ main{max-width:960px;margin:auto;padding:20px}h1{margin:0 0 6px}h2{margin-top:32
 .card{background:#fff;border:1px solid #dfe5dc;border-radius:14px;padding:16px;margin:12px 0;box-shadow:0 1px 4px #0001}
 .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.muted{color:#657268}.err{color:#a11}.ok{color:#176b35}
 input{flex:1;min-width:220px;padding:12px;border:1px solid #b9c4b8;border-radius:10px;font-size:16px}
+input[type=checkbox]{flex:none;min-width:0;width:20px;height:20px;padding:0;accent-color:#14532d}
+.remember{display:flex;gap:8px;align-items:center;margin-top:12px;cursor:pointer}
 button{padding:10px 16px;border:0;border-radius:10px;background:#14532d;color:#fff;font-weight:650;cursor:pointer}
 button.reject{background:#9b2226}button.secondary{background:#e8eee7;color:#17351f}button:disabled{opacity:.55}
 .meta{line-height:1.55;overflow-wrap:anywhere}.actions{display:flex;gap:10px;margin-top:14px;flex-wrap:wrap}
 a{color:#14532d;font-weight:650}.badge{display:inline-block;background:#e8eee7;border-radius:999px;padding:2px 9px;font-size:13px}
 </style></head><body><main>
 <h1>NoAgentApp Admin</h1>
-<p class="muted">Approve landlord listings and verifications. Your admin token stays only in this browser tab session.</p>
+<p class="muted">Approve landlord listings and verifications. Your admin token stays in this browser tab session, unless you choose to remember it on this device.</p>
 <section class="card"><label for="token"><strong>Admin token</strong></label>
 <div class="row" style="margin-top:10px"><input id="token" type="password" autocomplete="off" placeholder="Paste admin token">
 <button id="connect">Connect</button><button id="clear" class="secondary">Clear token</button>
 <button id="refresh" class="secondary">Refresh</button></div>
+<label class="remember" for="remember"><input id="remember" type="checkbox">Remember me on this device</label>
 <p id="status" class="muted" role="status"></p></section>
 <h2>Pending listings <span id="listing-count" class="badge">0</span></h2><div id="listings"></div>
 <h2>Pending verifications <span id="verification-count" class="badge">0</span></h2><div id="verifications"></div>
 <h2>Open reports <span id="report-count" class="badge">0</span></h2><div id="reports"></div>
 </main><script>
 'use strict';
-var tokenInput=document.getElementById('token'),statusEl=document.getElementById('status');
-tokenInput.value=sessionStorage.getItem('noagent_admin_token')||'';
+var tokenInput=document.getElementById('token'),rememberInput=document.getElementById('remember'),statusEl=document.getElementById('status');
+var rememberedToken=localStorage.getItem('noagent_admin_token')||'';
+tokenInput.value=rememberedToken||sessionStorage.getItem('noagent_admin_token')||'';
+rememberInput.checked=!!rememberedToken;
 function token(){return tokenInput.value.trim();}
 function esc(v){return String(v==null?'':v).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
 function money(v){return '₦'+Number(v||0).toLocaleString('en-NG');}
@@ -243,7 +248,8 @@ function renderReports(items){
 }
 async function load(){
   if(!token()){setStatus('Enter the admin token to load pending items.');return;}
-  sessionStorage.setItem('noagent_admin_token',token());
+  if(rememberInput.checked){localStorage.setItem('noagent_admin_token',token());sessionStorage.removeItem('noagent_admin_token');}
+  else{localStorage.removeItem('noagent_admin_token');sessionStorage.setItem('noagent_admin_token',token());}
   setStatus('Loading…');
   try{
     var results=await Promise.all([
@@ -257,9 +263,15 @@ async function load(){
 }
 document.getElementById('connect').addEventListener('click',load);
 document.getElementById('refresh').addEventListener('click',load);
+rememberInput.addEventListener('change',function(){
+  if(!token())return;
+  if(rememberInput.checked){localStorage.setItem('noagent_admin_token',token());sessionStorage.removeItem('noagent_admin_token');}
+  else{localStorage.removeItem('noagent_admin_token');sessionStorage.setItem('noagent_admin_token',token());}
+});
 document.getElementById('clear').addEventListener('click',function(){
-  sessionStorage.removeItem('noagent_admin_token');tokenInput.value='';
-  renderListings([]);renderVerifications([]);renderReports([]);setStatus('Token cleared from this tab session.');
+  localStorage.removeItem('noagent_admin_token');sessionStorage.removeItem('noagent_admin_token');
+  tokenInput.value='';rememberInput.checked=false;
+  renderListings([]);renderVerifications([]);renderReports([]);setStatus('Token cleared from this device.');
 });
 document.addEventListener('click',async function(e){
   var media=e.target.closest('[data-media]');

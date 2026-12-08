@@ -41,7 +41,13 @@ const tinyPng = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString(
     assert.match(adminPage.headers.get('content-type'), /text\/html/);
     assert.ok(adminHtml.includes('NoAgentApp Admin'));
     assert.ok(adminHtml.includes('sessionStorage'));
-    assert.ok(!adminHtml.includes('localStorage'), 'admin token must not use localStorage');
+    assert.ok(adminHtml.includes('Remember me on this device'));
+    assert.ok(adminHtml.includes('id="remember" type="checkbox"'));
+    assert.ok(adminHtml.includes("localStorage.getItem('noagent_admin_token')"), 'remembered token loads on page open');
+    assert.ok(adminHtml.includes("localStorage.setItem('noagent_admin_token',token())"), 'remember-me stores token in localStorage');
+    assert.ok(adminHtml.includes("localStorage.removeItem('noagent_admin_token')"), 'clear/uncheck removes remembered token');
+    assert.ok(adminHtml.includes("sessionStorage.removeItem('noagent_admin_token')"), 'clear removes session token too');
+    assert.ok(adminHtml.includes('if(token())load();'), 'saved token auto-connects on load');
     assert.ok(adminHtml.includes('/api/admin/listings?status=pending'));
     assert.ok(adminHtml.includes('/api/admin/verifications?status=pending'));
     assert.ok(adminHtml.includes('/api/admin/reports'));
