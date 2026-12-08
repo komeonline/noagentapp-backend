@@ -1,0 +1,1 @@
+{"description":"NoAgentApp backend — Node stdlib only, SQLite via node:sqlite","engines":{"node":">=22.5"},"name":"noagentapp-backend","private":true,"scripts":{"start":"node server.js","test":"node test.js"},"version":"1.0.0"}

@@ -1,0 +1,409 @@
+// NoAgentApp backend — Node.js standard library only (node:http + node:sqlite).
+// No npm dependencies. Requires Node >= 22.5 (node:sqlite); tested on Node 24.
+'use strict';
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { DatabaseSync } = require('node:sqlite');
+
+const PORT = Number(process.env.PORT || 8080);
+const HOST = process.env.HOST || '0.0.0.0';
+const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'data', 'noagentapp.db');
+const UPLOAD_DIR = process.env.UPLOAD_DIR || path.join(__dirname, 'data', 'uploads');
+const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
+const NIN_HASH_SECRET = process.env.NIN_HASH_SECRET || 'dev-only-change-me';
+const MAX_BODY = Number(process.env.MAX_BODY_BYTES || 20 * 1024 * 1024); // media arrives base64
+
+fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+
+const db = new DatabaseSync(DB_PATH);
+db.exec(`
+PRAGMA journal_mode=WAL;
+CREATE TABLE IF NOT EXISTS users(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, phone TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions(
+  token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS listings(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER REFERENCES users(id),
+  area TEXT NOT NULL, type TEXT NOT NULL, rent INTEGER NOT NULL, furnished TEXT NOT NULL DEFAULT 'Unfurnished',
+  description TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '', owner_name TEXT NOT NULL DEFAULT '',
+  related TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pending',
+  verified INTEGER NOT NULL DEFAULT 0, sample INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS media(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, listing_id INTEGER REFERENCES listings(id),
+  verification_id INTEGER, owner_id INTEGER, kind TEXT NOT NULL DEFAULT 'photo',
+  filename TEXT NOT NULL, mime TEXT NOT NULL DEFAULT 'application/octet-stream',
+  size INTEGER NOT NULL, file_path TEXT NOT NULL, private INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS verifications(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users(id),
+  listing_id INTEGER REFERENCES listings(id), full_name TEXT NOT NULL,
+  nin_hash TEXT NOT NULL, nin_last4 TEXT NOT NULL,
+  phone_confirmed INTEGER NOT NULL DEFAULT 0, consent INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL, reviewed_at TEXT);
+CREATE TABLE IF NOT EXISTS inspections(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, listing_id INTEGER NOT NULL REFERENCES listings(id),
+  user_id INTEGER, name TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '', date TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'requested', created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS reports(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, listing_id INTEGER NOT NULL REFERENCES listings(id),
+  user_id INTEGER, reason TEXT NOT NULL, details TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL);
+`);
+
+const now = () => new Date().toISOString();
+const sha256 = s => crypto.createHash('sha256').update(String(s)).digest('hex');
+function hashPassword(pw) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(pw, salt, 64).toString('hex');
+  return `scrypt:${salt}:${hash}`;
+}
+function checkPassword(pw, stored) {
+  const [, salt, hash] = String(stored).split(':');
+  if (!salt || !hash) return false;
+  const calc = crypto.scryptSync(pw, salt, 64);
+  return crypto.timingSafeEqual(calc, Buffer.from(hash, 'hex'));
+}
+const ninHash = nin => crypto.createHmac('sha256', NIN_HASH_SECRET).update(nin).digest('hex');
+
+// ---- seed sample listings (only when table is empty) ----
+if (db.prepare('SELECT COUNT(*) c FROM listings').get().c === 0) {
+  const seed = [
+    ['Ajegunle','Self-contained',350000,'Unfurnished','Room self-contained near Boundary, water running, prepaid meter.','Sample Owner A','+234 800 000 0001'],
+    ['Amukoko','1 bedroom',500000,'Unfurnished','Room and parlour self-contained, tiled, fenced compound.','Sample Owner B','+234 800 000 0002'],
+    ['Alaba Oro','2 bedroom',800000,'Unfurnished','2 bedroom flat, POP ceiling, close to Alaba Oro bus stop.','Sample Owner C','+234 800 000 0003'],
+    ['Awodi-Ora','Single room',180000,'Unfurnished','Single room in a quiet compound, shared kitchen.','Sample Owner D','+234 800 000 0004'],
+    ['Ajegunle','1 bedroom',650000,'Furnished','Furnished mini flat with AC and inverter.','Sample Owner E','+234 800 000 0005'],
+    ['Amukoko','Self-contained',300000,'Unfurnished','Self-contained off Ojo Road, borehole water.','Sample Owner F','+234 800 000 0006'],
+    ['Awodi-Ora','2 bedroom',900000,'Unfurnished','2 bedroom flat upstairs, balcony, prepaid meter.','Sample Owner G','+234 800 000 0007'],
+    ['Alaba Oro','Self-contained',400000,'Furnished','Furnished self-contained, bed and wardrobe included.','Sample Owner H','+234 800 000 0008'],
+  ];
+  const ins = db.prepare(`INSERT INTO listings(owner_id,area,type,rent,furnished,description,owner_name,phone,status,verified,sample,created_at,updated_at)
+    VALUES(NULL,?,?,?,?,?,?,?,'approved',1,1,?,?)`);
+  for (const s of seed) ins.run(...s, now(), now());
+}
+
+// ---- helpers ----
+function send(res, code, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(code, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Admin-Token',
+    'Access-Control-Allow-Methods': 'GET,POST,PATCH,DELETE,OPTIONS' });
+  res.end(body);
+}
+const err = (res, code, msg) => send(res, code, { error: msg });
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0; const chunks = [];
+    req.on('data', c => { size += c.length; if (size > MAX_BODY) { reject(new Error('body too large')); req.destroy(); } else chunks.push(c); });
+    req.on('end', () => {
+      if (!chunks.length) return resolve({});
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+      catch { reject(new Error('invalid JSON')); }
+    });
+    req.on('error', reject);
+  });
+}
+function authUser(req) {
+  const h = req.headers.authorization || '';
+  if (!h.startsWith('Bearer ')) return null;
+  const row = db.prepare('SELECT user_id FROM sessions WHERE token_hash=?').get(sha256(h.slice(7)));
+  if (!row) return null;
+  return db.prepare('SELECT id,name,phone,created_at FROM users WHERE id=?').get(row.user_id) || null;
+}
+const isAdmin = req => !!ADMIN_TOKEN &&
+  (req.headers['x-admin-token'] === ADMIN_TOKEN || req.headers.authorization === `Bearer ${ADMIN_TOKEN}`);
+function issueToken(userId) {
+  const token = crypto.randomBytes(32).toString('hex');
+  db.prepare('INSERT INTO sessions(token_hash,user_id,created_at) VALUES(?,?,?)').run(sha256(token), userId, now());
+  return token;
+}
+function publicListing(row) {
+  if (!row) return null;
+  const media = db.prepare('SELECT id,kind,filename,mime,size FROM media WHERE listing_id=? AND private=0 ORDER BY id').all(row.id)
+    .map(m => ({ ...m, url: `/api/media/${m.id}` }));
+  return { id: row.id, ownerId: row.owner_id, area: row.area, type: row.type, rent: row.rent,
+    furnished: row.furnished, description: row.description, phone: row.phone, ownerName: row.owner_name,
+    related: row.related, status: row.status, verified: !!row.verified, sample: !!row.sample,
+    fees: { agent: 0, inspection: 0, agreement: 0 }, totalMoveIn: row.rent,
+    media, createdAt: row.created_at, updatedAt: row.updated_at };
+}
+function publicVerification(row) { // NEVER includes full NIN or its hash
+  if (!row) return null;
+  const docs = db.prepare('SELECT id,kind,filename,mime,size FROM media WHERE verification_id=? ORDER BY id').all(row.id)
+    .map(m => ({ ...m, url: `/api/media/${m.id}` }));
+  return { id: row.id, userId: row.user_id, listingId: row.listing_id, fullName: row.full_name,
+    ninLast4: row.nin_last4, phoneConfirmed: !!row.phone_confirmed, consent: !!row.consent,
+    status: row.status, documents: docs, createdAt: row.created_at, reviewedAt: row.reviewed_at };
+}
+function saveMedia({ listingId = null, verificationId = null, ownerId = null, kind = 'photo', filename, mime, dataBase64, isPrivate = 0 }) {
+  if (!filename || !dataBase64) throw new Error('filename and dataBase64 required');
+  const b64 = String(dataBase64).replace(/^data:[^;]+;base64,/, '');
+  const buf = Buffer.from(b64, 'base64');
+  if (!buf.length) throw new Error('empty file');
+  const safe = path.basename(String(filename)).replace(/[^\w.\- ]/g, '_') || 'file';
+  const dir = path.join(UPLOAD_DIR, verificationId ? `verification-${verificationId}` : `listing-${listingId || 'misc'}`);
+  fs.mkdirSync(dir, { recursive: true });
+  const filePath = path.join(dir, `${Date.now()}-${crypto.randomBytes(4).toString('hex')}-${safe}`);
+  fs.writeFileSync(filePath, buf);
+  const info = db.prepare(`INSERT INTO media(listing_id,verification_id,owner_id,kind,filename,mime,size,file_path,private,created_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?)`).run(listingId, verificationId, ownerId, kind, safe,
+    mime || 'application/octet-stream', buf.length, filePath, isPrivate, now());
+  return { id: Number(info.lastInsertRowid), kind, filename: safe, mime: mime || 'application/octet-stream',
+    size: buf.length, url: `/api/media/${info.lastInsertRowid}` };
+}
+const getListing = id => db.prepare('SELECT * FROM listings WHERE id=?').get(id);
+const canSeeListing = (req, row) => row && (row.status === 'approved' || isAdmin(req) ||
+  (authUser(req) && authUser(req).id === row.owner_id));
+
+// ---- routes ----
+async function handle(req, res) {
+  const url = new URL(req.url, 'http://x');
+  const p = url.pathname.replace(/\/$/, '') || '/';
+  const q = url.searchParams;
+  const seg = p.split('/').filter(Boolean);
+  if (req.method === 'OPTIONS') return send(res, 204, {});
+
+  if (p === '/' || p === '/health') {
+    return send(res, 200, { ok: true, service: 'noagentapp-backend', time: now(),
+      listings: db.prepare('SELECT COUNT(*) c FROM listings').get().c });
+  }
+
+  // Auth
+  if (p === '/api/auth/register' && req.method === 'POST') {
+    const b = await readBody(req);
+    const name = String(b.name || '').trim(), phone = String(b.phone || '').trim(), pw = String(b.password || '');
+    if (!name || !phone || pw.length < 6) return err(res, 400, 'name, phone and password (min 6 chars) required');
+    if (db.prepare('SELECT id FROM users WHERE phone=?').get(phone)) return err(res, 409, 'phone already registered');
+    const info = db.prepare('INSERT INTO users(name,phone,password_hash,created_at) VALUES(?,?,?,?)')
+      .run(name, phone, hashPassword(pw), now());
+    const user = { id: Number(info.lastInsertRowid), name, phone };
+    return send(res, 201, { user, token: issueToken(user.id) });
+  }
+  if (p === '/api/auth/login' && req.method === 'POST') {
+    const b = await readBody(req);
+    const row = db.prepare('SELECT * FROM users WHERE phone=?').get(String(b.phone || '').trim());
+    if (!row || !checkPassword(String(b.password || ''), row.password_hash)) return err(res, 401, 'invalid phone or password');
+    return send(res, 200, { user: { id: row.id, name: row.name, phone: row.phone }, token: issueToken(row.id) });
+  }
+  if (p === '/api/auth/me' && req.method === 'GET') {
+    const u = authUser(req); if (!u) return err(res, 401, 'login required');
+    return send(res, 200, { user: u });
+  }
+
+  // Listings search/list
+  if (p === '/api/listings' && req.method === 'GET') {
+    const where = [], args = [];
+    if (q.get('mine') === '1') {
+      const u = authUser(req); if (!u) return err(res, 401, 'login required');
+      where.push('owner_id=?'); args.push(u.id);
+    } else if (isAdmin(req) && q.get('status')) {
+      where.push('status=?'); args.push(q.get('status'));
+    } else if (isAdmin(req) && q.get('all') === '1') { /* all */ }
+    else where.push("status='approved'");
+    if (q.get('area')) { where.push('area=?'); args.push(q.get('area')); }
+    if (q.get('type')) { where.push('type=?'); args.push(q.get('type')); }
+    if (q.get('furnished')) { where.push('furnished=?'); args.push(q.get('furnished')); }
+    if (q.get('maxRent')) { where.push('rent<=?'); args.push(Number(q.get('maxRent'))); }
+    if (q.get('minRent')) { where.push('rent>=?'); args.push(Number(q.get('minRent'))); }
+    if (q.get('q')) { where.push('(description LIKE ? OR area LIKE ? OR type LIKE ?)');
+      const like = `%${q.get('q')}%`; args.push(like, like, like); }
+    const rows = db.prepare(`SELECT * FROM listings ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+      ORDER BY id DESC LIMIT 200`).all(...args);
+    return send(res, 200, { listings: rows.map(publicListing) });
+  }
+  if (p === '/api/listings' && req.method === 'POST') {
+    const u = authUser(req); if (!u) return err(res, 401, 'login required');
+    const b = await readBody(req);
+    const rent = Number(b.rent);
+    if (!b.area || !b.type || !rent || rent <= 0) return err(res, 400, 'area, type and positive rent required');
+    const info = db.prepare(`INSERT INTO listings(owner_id,area,type,rent,furnished,description,phone,owner_name,related,status,verified,sample,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,'pending',0,0,?,?)`).run(u.id, String(b.area), String(b.type), rent,
+      String(b.furnished || 'Unfurnished'), String(b.description || ''), String(b.phone || u.phone),
+      String(b.ownerName || u.name), String(b.related || ''), now(), now());
+    const id = Number(info.lastInsertRowid);
+    for (const m of (Array.isArray(b.media) ? b.media : [])) {
+      try { saveMedia({ listingId: id, ownerId: u.id, kind: m.kind || 'photo', filename: m.filename, mime: m.mime, dataBase64: m.dataBase64 }); }
+      catch (e) { return err(res, 400, `media: ${e.message}`); }
+    }
+    return send(res, 201, { listing: publicListing(getListing(id)) });
+  }
+
+  // Media download
+  if (seg[0] === 'api' && seg[1] === 'media' && seg[2] && req.method === 'GET') {
+    const m = db.prepare('SELECT * FROM media WHERE id=?').get(Number(seg[2]));
+    if (!m) return err(res, 404, 'media not found');
+    if (m.private) {
+      const u = authUser(req);
+      if (!isAdmin(req) && (!u || u.id !== m.owner_id)) return err(res, 403, 'private document');
+    } else if (m.listing_id) {
+      const row = getListing(m.listing_id);
+      if (!canSeeListing(req, row)) return err(res, 403, 'not available');
+    }
+    if (!fs.existsSync(m.file_path)) return err(res, 404, 'file missing');
+    res.writeHead(200, { 'Content-Type': m.mime, 'Content-Length': m.size,
+      'Content-Disposition': `inline; filename="${m.filename}"`, 'Access-Control-Allow-Origin': '*' });
+    return fs.createReadStream(m.file_path).pipe(res);
+  }
+
+  // Verification submission (private)
+  if (p === '/api/verifications' && req.method === 'POST') {
+    const u = authUser(req); if (!u) return err(res, 401, 'login required');
+    const b = await readBody(req);
+    const nin = String(b.nin || '').replace(/\D/g, '');
+    if (!b.fullName || nin.length !== 11) return err(res, 400, 'fullName and 11-digit nin required');
+    if (!b.consent) return err(res, 400, 'consent required');
+    let listingId = b.listingId ? Number(b.listingId) : null;
+    if (listingId) {
+      const row = getListing(listingId);
+      if (!row) return err(res, 404, 'listing not found');
+      if (row.owner_id !== u.id && !isAdmin(req)) return err(res, 403, 'not your listing');
+    }
+    const info = db.prepare(`INSERT INTO verifications(user_id,listing_id,full_name,nin_hash,nin_last4,phone_confirmed,consent,status,created_at)
+      VALUES(?,?,?,?,?,?,?,'pending',?)`).run(u.id, listingId, String(b.fullName), ninHash(nin), nin.slice(-4),
+      b.phoneConfirmed ? 1 : 0, 1, now());
+    const vid = Number(info.lastInsertRowid);
+    for (const d of (Array.isArray(b.documents) ? b.documents : [])) {
+      try { saveMedia({ verificationId: vid, ownerId: u.id, kind: d.kind || 'document',
+        filename: d.filename, mime: d.mime, dataBase64: d.dataBase64, isPrivate: 1 }); }
+      catch (e) { return err(res, 400, `document: ${e.message}`); }
+    }
+    const row = db.prepare('SELECT * FROM verifications WHERE id=?').get(vid);
+    return send(res, 201, { verification: publicVerification(row) });
+  }
+  if (p === '/api/verifications/me' && req.method === 'GET') {
+    const u = authUser(req); if (!u) return err(res, 401, 'login required');
+    const rows = db.prepare('SELECT * FROM verifications WHERE user_id=? ORDER BY id DESC').all(u.id);
+    return send(res, 200, { verifications: rows.map(publicVerification) });
+  }
+
+  // Inspections (mine)
+  if (p === '/api/inspections/me' && req.method === 'GET') {
+    const u = authUser(req); if (!u) return err(res, 401, 'login required');
+    const rows = db.prepare(`SELECT i.*, l.area, l.type FROM inspections i JOIN listings l ON l.id=i.listing_id
+      WHERE i.user_id=? ORDER BY i.id DESC`).all(u.id);
+    return send(res, 200, { inspections: rows });
+  }
+
+  // Admin
+  if (seg[0] === 'api' && seg[1] === 'admin') {
+    if (!ADMIN_TOKEN) return err(res, 503, 'ADMIN_TOKEN not configured on server');
+    if (!isAdmin(req)) return err(res, 401, 'admin token required');
+    if (p === '/api/admin/listings' && req.method === 'GET') {
+      const st = q.get('status');
+      const rows = st ? db.prepare('SELECT * FROM listings WHERE status=? ORDER BY id DESC').all(st)
+                      : db.prepare('SELECT * FROM listings ORDER BY id DESC').all();
+      return send(res, 200, { listings: rows.map(publicListing) });
+    }
+    if (p === '/api/admin/verifications' && req.method === 'GET') {
+      const st = q.get('status');
+      const rows = st ? db.prepare('SELECT * FROM verifications WHERE status=? ORDER BY id DESC').all(st)
+                      : db.prepare('SELECT * FROM verifications ORDER BY id DESC').all();
+      return send(res, 200, { verifications: rows.map(publicVerification) });
+    }
+    if (p === '/api/admin/reports' && req.method === 'GET') {
+      return send(res, 200, { reports: db.prepare('SELECT * FROM reports ORDER BY id DESC').all() });
+    }
+    const m = p.match(/^\/api\/admin\/(listings|verifications)\/(\d+)\/(approve|reject)$/);
+    if (m && req.method === 'POST') {
+      const [, kind, idS, action] = m; const id = Number(idS);
+      const status = action === 'approve' ? 'approved' : 'rejected';
+      if (kind === 'listings') {
+        if (!getListing(id)) return err(res, 404, 'listing not found');
+        db.prepare('UPDATE listings SET status=?, updated_at=? WHERE id=?').run(status, now(), id);
+        return send(res, 200, { listing: publicListing(getListing(id)) });
+      }
+      const v = db.prepare('SELECT * FROM verifications WHERE id=?').get(id);
+      if (!v) return err(res, 404, 'verification not found');
+      db.prepare('UPDATE verifications SET status=?, reviewed_at=? WHERE id=?').run(status, now(), id);
+      if (v.listing_id) db.prepare('UPDATE listings SET verified=?, updated_at=? WHERE id=?')
+        .run(action === 'approve' ? 1 : 0, now(), v.listing_id);
+      return send(res, 200, { verification: publicVerification(db.prepare('SELECT * FROM verifications WHERE id=?').get(id)) });
+    }
+    return err(res, 404, 'admin route not found');
+  }
+
+  // Listing by id + sub-resources
+  const lm = p.match(/^\/api\/listings\/(\d+)(\/(media|inspections|reports))?$/);
+  if (lm) {
+    const id = Number(lm[1]), sub = lm[3];
+    const row = getListing(id);
+    if (!sub && req.method === 'GET') {
+      if (!canSeeListing(req, row)) return err(res, 404, 'listing not found');
+      return send(res, 200, { listing: publicListing(row) });
+    }
+    if (!sub && (req.method === 'PATCH' || req.method === 'DELETE')) {
+      const u = authUser(req);
+      if (!row) return err(res, 404, 'listing not found');
+      if (!isAdmin(req) && (!u || u.id !== row.owner_id)) return err(res, 403, 'not your listing');
+      if (req.method === 'DELETE') {
+        db.prepare('DELETE FROM media WHERE listing_id=?').run(id);
+        db.prepare('DELETE FROM inspections WHERE listing_id=?').run(id);
+        db.prepare('DELETE FROM reports WHERE listing_id=?').run(id);
+        db.prepare('UPDATE verifications SET listing_id=NULL WHERE listing_id=?').run(id);
+        db.prepare('DELETE FROM listings WHERE id=?').run(id);
+        return send(res, 200, { deleted: id });
+      }
+      const b = await readBody(req);
+      const fields = { area: 'area', type: 'type', rent: 'rent', furnished: 'furnished',
+        description: 'description', phone: 'phone', related: 'related' };
+      for (const [k, col] of Object.entries(fields)) {
+        if (b[k] !== undefined) db.prepare(`UPDATE listings SET ${col}=?, updated_at=? WHERE id=?`)
+          .run(k === 'rent' ? Number(b[k]) : String(b[k]), now(), id);
+      }
+      return send(res, 200, { listing: publicListing(getListing(id)) });
+    }
+    if (sub === 'media' && req.method === 'POST') {
+      const u = authUser(req);
+      if (!row) return err(res, 404, 'listing not found');
+      if (!isAdmin(req) && (!u || u.id !== row.owner_id)) return err(res, 403, 'not your listing');
+      const b = await readBody(req);
+      try {
+        const media = saveMedia({ listingId: id, ownerId: row.owner_id, kind: b.kind || 'photo',
+          filename: b.filename, mime: b.mime, dataBase64: b.dataBase64 });
+        return send(res, 201, { media });
+      } catch (e) { return err(res, 400, e.message); }
+    }
+    if (sub === 'inspections' && req.method === 'POST') {
+      if (!row || row.status !== 'approved') return err(res, 404, 'listing not found');
+      const b = await readBody(req);
+      if (!b.name || !b.date) return err(res, 400, 'name and date required');
+      const u = authUser(req);
+      const info = db.prepare('INSERT INTO inspections(listing_id,user_id,name,phone,date,created_at) VALUES(?,?,?,?,?,?)')
+        .run(id, u ? u.id : null, String(b.name), String(b.phone || ''), String(b.date), now());
+      return send(res, 201, { inspection: db.prepare('SELECT * FROM inspections WHERE id=?').get(Number(info.lastInsertRowid)) });
+    }
+    if (sub === 'inspections' && req.method === 'GET') {
+      const u = authUser(req);
+      if (!row) return err(res, 404, 'listing not found');
+      if (!isAdmin(req) && (!u || u.id !== row.owner_id)) return err(res, 403, 'not your listing');
+      return send(res, 200, { inspections: db.prepare('SELECT * FROM inspections WHERE listing_id=? ORDER BY id DESC').all(id) });
+    }
+    if (sub === 'reports' && req.method === 'POST') {
+      if (!row) return err(res, 404, 'listing not found');
+      const b = await readBody(req);
+      if (!b.reason) return err(res, 400, 'reason required');
+      const u = authUser(req);
+      const info = db.prepare('INSERT INTO reports(listing_id,user_id,reason,details,created_at) VALUES(?,?,?,?,?)')
+        .run(id, u ? u.id : null, String(b.reason), String(b.details || ''), now());
+      return send(res, 201, { report: db.prepare('SELECT * FROM reports WHERE id=?').get(Number(info.lastInsertRowid)) });
+    }
+  }
+
+  return err(res, 404, 'route not found');
+}
+
+const server = http.createServer((req, res) => {
+  handle(req, res).catch(e => {
+    if (!res.headersSent) err(res, e.message === 'body too large' ? 413 : 400, e.message);
+  });
+});
+if (require.main === module) {
+  server.listen(PORT, HOST, () => console.log(`NoAgentApp backend on http://${HOST}:${PORT} db=${DB_PATH}`));
+}
+module.exports = { server, db };

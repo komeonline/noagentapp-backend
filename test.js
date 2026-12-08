@@ -1,0 +1,146 @@
+// End-to-end test: spawns server on a temp DB, exercises every endpoint group.
+'use strict';
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const assert = require('node:assert');
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'noagent-test-'));
+const PORT = 18099;
+const BASE = `http://127.0.0.1:${PORT}`;
+const env = { ...process.env, PORT: String(PORT), HOST: '127.0.0.1',
+  DB_PATH: path.join(tmp, 'test.db'), UPLOAD_DIR: path.join(tmp, 'uploads'),
+  ADMIN_TOKEN: 'test-admin-token', NIN_HASH_SECRET: 'test-secret' };
+const srv = spawn(process.execPath, [path.join(__dirname, 'server.js')], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+let log = ''; srv.stdout.on('data', d => log += d); srv.stderr.on('data', d => log += d);
+
+async function call(method, p, body, headers = {}) {
+  const r = await fetch(BASE + p, { method, headers: { 'Content-Type': 'application/json', ...headers },
+    body: body === undefined ? undefined : JSON.stringify(body) });
+  const text = await r.text();
+  let json; try { json = JSON.parse(text); } catch { json = { raw: text }; }
+  return { status: r.status, json, text };
+}
+const tinyPng = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString('base64');
+
+(async () => {
+  try {
+    for (let i = 0; i < 50; i++) {
+      try { const r = await fetch(BASE + '/health'); if (r.ok) break; } catch {}
+      await new Promise(r => setTimeout(r, 200));
+    }
+    let r = await call('GET', '/health');
+    assert.strictEqual(r.status, 200); assert.strictEqual(r.json.ok, true);
+    assert.strictEqual(r.json.listings, 8, 'seeded 8 samples');
+    console.log('ok health + seed');
+
+    r = await call('GET', '/api/listings?area=Ajegunle&maxRent=400000');
+    assert.strictEqual(r.json.listings.length, 1);
+    assert.strictEqual(r.json.listings[0].fees.agent, 0);
+    r = await call('GET', '/api/listings?q=prepaid');
+    assert.ok(r.json.listings.length >= 2);
+    console.log('ok listings search/filters');
+
+    r = await call('POST', '/api/auth/register', { name: 'Test Landlord', phone: '+2348012345678', password: 'secret123' });
+    assert.strictEqual(r.status, 201, JSON.stringify(r.json));
+    const token = r.json.token; const auth = { Authorization: `Bearer ${token}` };
+    r = await call('POST', '/api/auth/register', { name: 'Dup', phone: '+2348012345678', password: 'secret123' });
+    assert.strictEqual(r.status, 409);
+    r = await call('POST', '/api/auth/login', { phone: '+2348012345678', password: 'wrong-pass' });
+    assert.strictEqual(r.status, 401);
+    r = await call('POST', '/api/auth/login', { phone: '+2348012345678', password: 'secret123' });
+    assert.strictEqual(r.status, 200);
+    r = await call('GET', '/api/auth/me', undefined, auth);
+    assert.strictEqual(r.json.user.name, 'Test Landlord');
+    console.log('ok auth register/login/me');
+
+    r = await call('POST', '/api/listings', { area: 'Amukoko', type: 'Self-contained', rent: 320000,
+      description: 'Test house', media: [{ kind: 'photo', filename: 'room.png', mime: 'image/png', dataBase64: tinyPng }] }, auth);
+    assert.strictEqual(r.status, 201, JSON.stringify(r.json));
+    const lid = r.json.listing.id;
+    assert.strictEqual(r.json.listing.status, 'pending');
+    assert.strictEqual(r.json.listing.media.length, 1);
+    r = await call('GET', '/api/listings');
+    assert.ok(!r.json.listings.some(l => l.id === lid), 'pending listing hidden from public');
+    r = await call('GET', `/api/listings/${lid}`, undefined, auth);
+    assert.strictEqual(r.status, 200);
+    r = await call('PATCH', `/api/listings/${lid}`, { rent: 300000 }, auth);
+    assert.strictEqual(r.json.listing.rent, 300000);
+    r = await call('POST', `/api/listings/${lid}/media`,
+      { kind: 'video', filename: 'tour.mp4', mime: 'video/mp4', dataBase64: tinyPng }, auth);
+    assert.strictEqual(r.status, 201);
+    const mediaId = r.json.media.id;
+    console.log('ok listing CRUD + media upload');
+
+    const NIN = '12345678901';
+    r = await call('POST', '/api/verifications', { listingId: lid, fullName: 'Test Landlord', nin: NIN,
+      phoneConfirmed: true, consent: true,
+      documents: [{ kind: 'id', filename: 'id.png', mime: 'image/png', dataBase64: tinyPng }] }, auth);
+    assert.strictEqual(r.status, 201, JSON.stringify(r.json));
+    const vid = r.json.verification.id;
+    assert.strictEqual(r.json.verification.ninLast4, '8901');
+    assert.ok(!r.text.includes(NIN), 'full NIN must never be returned');
+    assert.ok(!('ninHash' in r.json.verification) && !('nin_hash' in r.json.verification));
+    const docId = r.json.verification.documents[0].id;
+    let mr = await fetch(`${BASE}/api/media/${docId}`);
+    assert.strictEqual(mr.status, 403, 'private doc blocked without auth');
+    mr = await fetch(`${BASE}/api/media/${docId}`, { headers: auth });
+    assert.strictEqual(mr.status, 200, 'owner can fetch private doc');
+    console.log('ok verification private (NIN hashed+last4 only)');
+
+    const admin = { 'X-Admin-Token': 'test-admin-token' };
+    r = await call('GET', '/api/admin/verifications?status=pending', undefined, admin);
+    assert.strictEqual(r.json.verifications.length, 1);
+    assert.ok(!r.text.includes(NIN));
+    r = await call('POST', `/api/admin/verifications/${vid}/approve`, {}, admin);
+    assert.strictEqual(r.json.verification.status, 'approved');
+    r = await call('GET', '/api/admin/listings?status=pending', undefined, admin);
+    assert.strictEqual(r.json.listings.length, 1);
+    r = await call('POST', `/api/admin/listings/${lid}/approve`, {}, admin);
+    assert.strictEqual(r.json.listing.status, 'approved');
+    assert.strictEqual(r.json.listing.verified, true);
+    r = await call('GET', '/api/listings');
+    assert.ok(r.json.listings.some(l => l.id === lid), 'approved listing public');
+    mr = await fetch(`${BASE}/api/media/${mediaId}`);
+    assert.strictEqual(mr.status, 200, 'public media served');
+    r = await call('POST', `/api/admin/listings/${lid}/approve`, {}, {});
+    assert.strictEqual(r.status, 401, 'admin requires token');
+    console.log('ok admin approve listing+verification');
+
+    r = await call('POST', `/api/listings/${lid}/inspections`,
+      { name: 'Tenant One', phone: '+2348099999999', date: '2026-12-12' }, auth);
+    assert.strictEqual(r.status, 201);
+    r = await call('GET', '/api/inspections/me', undefined, auth);
+    assert.strictEqual(r.json.inspections.length, 1);
+    r = await call('GET', `/api/listings/${lid}/inspections`, undefined, auth);
+    assert.strictEqual(r.json.inspections.length, 1);
+    console.log('ok inspections');
+
+    r = await call('POST', `/api/listings/${lid}/reports`, { reason: 'Wrong rent', details: 'test' });
+    assert.strictEqual(r.status, 201);
+    r = await call('GET', '/api/admin/reports', undefined, admin);
+    assert.strictEqual(r.json.reports.length, 1);
+    console.log('ok reports');
+
+    r = await call('DELETE', `/api/listings/${lid}`, undefined, auth);
+    assert.strictEqual(r.status, 200);
+    r = await call('GET', `/api/listings/${lid}`, undefined, auth);
+    assert.strictEqual(r.status, 404);
+    console.log('ok delete');
+
+    srv.kill();
+    await new Promise(r2 => setTimeout(r2, 300));
+    const dbBytes = fs.readFileSync(path.join(tmp, 'test.db')).toString('latin1');
+    assert.ok(!dbBytes.includes(NIN), 'full NIN must not be stored in DB');
+    assert.ok(!dbBytes.includes('secret123'), 'plaintext password must not be stored');
+    console.log('ok secrets not stored in plaintext');
+    console.log('\nALL TESTS PASSED');
+  } catch (e) {
+    console.error('TEST FAILED:', e.message); console.error(log);
+    srv.kill(); process.exit(1);
+  } finally {
+    srv.kill();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+})();
