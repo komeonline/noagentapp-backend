@@ -140,13 +140,19 @@ function publicListing(row, req = null) {
     fees: { agent: 0, inspection: 0, agreement: 0 }, totalMoveIn: row.rent,
     media, createdAt: row.created_at, updatedAt: row.updated_at };
 }
+function latestListingForOwner(userId) {
+  return db.prepare(`SELECT * FROM listings WHERE owner_id=? AND sample=0
+    ORDER BY (status IN ('pending','approved')) DESC, verified ASC, id DESC LIMIT 1`).get(userId) || null;
+}
 function publicVerification(row) { // NEVER includes full NIN or its hash
   if (!row) return null;
+  const linked = row.listing_id ? getListing(row.listing_id) : null;
   const docs = db.prepare('SELECT id,kind,filename,mime,size FROM media WHERE verification_id=? ORDER BY id').all(row.id)
     .map(m => ({ ...m, url: `/api/media/${m.id}`, isMain: m.id === row.main_media_id }));
   return { id: row.id, mainMediaId: row.main_media_id || null, userId: row.user_id, listingId: row.listing_id, fullName: row.full_name,
     ninLast4: row.nin_last4, phoneConfirmed: !!row.phone_confirmed, consent: !!row.consent,
-    status: row.status, documents: docs, createdAt: row.created_at, reviewedAt: row.reviewed_at };
+    status: row.status, documents: docs, createdAt: row.created_at, reviewedAt: row.reviewed_at,
+    listing: linked ? { id: linked.id, type: linked.type, area: linked.area, status: linked.status, verified: !!linked.verified } : null };
 }
 function saveMedia({ listingId = null, verificationId = null, ownerId = null, kind = 'photo', filename, mime, dataBase64, isPrivate = 0 }) {
   if (!filename || !dataBase64) throw new Error('filename and dataBase64 required');
@@ -249,7 +255,7 @@ function renderVerifications(items){
   document.getElementById('verification-count').textContent=items.length;
   document.getElementById('verifications').innerHTML=items.length?items.map(function(v){
     return '<article class="card"><strong>#'+v.id+' · '+esc(v.fullName)+'</strong><div class="meta">'+
-    'NIN: ••••'+esc(v.ninLast4)+'<br>Listing: '+(v.listingId?'#'+v.listingId:'None')+
+    'NIN: ••••'+esc(v.ninLast4)+'<br>Listing: '+(v.listing?('#'+v.listing.id+' · '+esc(v.listing.type)+' · '+esc(v.listing.area)+' ('+esc(v.listing.status)+')'):(v.listingId?'#'+v.listingId:'None — will link to owner latest listing on approve'))+
     '<br>Phone confirmed: '+(v.phoneConfirmed?'Yes':'No')+'<br>Consent: '+(v.consent?'Yes':'No')+
     '<br>Documents:<br>'+mediaLinks(v.documents)+'<br><span class="muted">Submitted '+esc(v.createdAt)+'</span></div>'+
     actionButtons('verifications',v.id)+'</article>';
@@ -451,6 +457,7 @@ async function handle(req, res) {
     if (!b.fullName || nin.length !== 11) return err(res, 400, 'fullName and 11-digit nin required');
     if (!b.consent) return err(res, 400, 'consent required');
     let listingId = b.listingId ? Number(b.listingId) : null;
+    if (!listingId) { const latest = latestListingForOwner(u.id); if (latest) listingId = latest.id; }
     if (listingId) {
       const row = getListing(listingId);
       if (!row) return err(res, 404, 'listing not found');
@@ -519,9 +526,11 @@ async function handle(req, res) {
       }
       const v = db.prepare('SELECT * FROM verifications WHERE id=?').get(id);
       if (!v) return err(res, 404, 'verification not found');
-      db.prepare('UPDATE verifications SET status=?, reviewed_at=? WHERE id=?').run(status, now(), id);
-      if (v.listing_id) db.prepare('UPDATE listings SET verified=?, updated_at=? WHERE id=?')
-        .run(action === 'approve' ? 1 : 0, now(), v.listing_id);
+      let listingId = v.listing_id;
+      if (!listingId) { const latest = latestListingForOwner(v.user_id); if (latest) listingId = latest.id; }
+      db.prepare('UPDATE verifications SET status=?, reviewed_at=?, listing_id=? WHERE id=?').run(status, now(), listingId, id);
+      if (listingId) db.prepare('UPDATE listings SET verified=?, updated_at=? WHERE id=?')
+        .run(action === 'approve' ? 1 : 0, now(), listingId);
       return send(res, 200, { verification: publicVerification(db.prepare('SELECT * FROM verifications WHERE id=?').get(id)) });
     }
     return err(res, 404, 'admin route not found');

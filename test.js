@@ -158,6 +158,28 @@ const tinyPng = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString(
     assert.strictEqual(r.status, 401, 'admin requires token');
     console.log('ok admin approve listing+verification');
 
+    // Verification without listingId auto-links to owner's latest listing.
+    r = await call('POST', '/api/listings', { area: 'Amukoko', type: 'Self-contained', rent: 350000,
+      description: 'Auto-link target', phone: '+2348012345678' }, auth);
+    const lid2 = r.json.listing.id;
+    r = await call('POST', '/api/verifications', { fullName: 'Test Landlord', nin: NIN,
+      phoneConfirmed: true, consent: true, documents: [] }, auth);
+    assert.strictEqual(r.status, 201, JSON.stringify(r.json));
+    assert.strictEqual(r.json.verification.listingId, lid2, 'verification auto-linked to latest listing');
+    assert.strictEqual(r.json.verification.listing.id, lid2, 'admin verification includes listing summary');
+    const vid2 = r.json.verification.id;
+    // Simulate legacy unlinked row (Listing: None), then approve.
+    const { DatabaseSync } = require('node:sqlite');
+    const tdb = new DatabaseSync(env.DB_PATH);
+    tdb.prepare('UPDATE verifications SET listing_id=NULL WHERE id=?').run(vid2); tdb.close();
+    r = await call('GET', '/api/admin/verifications?status=pending', undefined, admin);
+    assert.strictEqual(r.json.verifications.find(v => v.id === vid2).listingId, null, 'legacy row unlinked before approve');
+    r = await call('POST', `/api/admin/verifications/${vid2}/approve`, {}, admin);
+    assert.strictEqual(r.json.verification.listingId, lid2, 'legacy verification linked on approve');
+    r = await call('GET', `/api/listings/${lid2}`, undefined, auth);
+    assert.strictEqual(r.json.listing.verified, true, 'legacy approve marks listing verified');
+    console.log('ok verification auto-link + legacy approve links latest listing');
+
     r = await call('POST', `/api/listings/${lid}/inspections`,
       { name: 'Tenant One', phone: '+2348099999999', date: '2026-12-12' }, auth);
     assert.strictEqual(r.status, 201);
