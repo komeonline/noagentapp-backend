@@ -55,6 +55,10 @@ CREATE TABLE IF NOT EXISTS reports(
   status TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL);
 `);
 
+// migration: main (hero) photo selection
+if (!db.prepare('PRAGMA table_info(listings)').all().some(c => c.name === 'main_media_id')) {
+  db.exec('ALTER TABLE listings ADD COLUMN main_media_id INTEGER');
+}
 const now = () => new Date().toISOString();
 const sha256 = s => crypto.createHash('sha256').update(String(s)).digest('hex');
 function hashPassword(pw) {
@@ -126,8 +130,8 @@ function issueToken(userId) {
 function publicListing(row) {
   if (!row) return null;
   const media = db.prepare('SELECT id,kind,filename,mime,size FROM media WHERE listing_id=? AND private=0 ORDER BY id').all(row.id)
-    .map(m => ({ ...m, url: `/api/media/${m.id}` }));
-  return { id: row.id, ownerId: row.owner_id, area: row.area, type: row.type, rent: row.rent,
+    .map(m => ({ ...m, url: `/api/media/${m.id}`, isMain: m.id === row.main_media_id }));
+  return { id: row.id, mainMediaId: row.main_media_id || null, ownerId: row.owner_id, area: row.area, type: row.type, rent: row.rent,
     furnished: row.furnished, description: row.description, phone: row.phone, ownerName: row.owner_name,
     related: row.related, status: row.status, verified: !!row.verified, sample: !!row.sample,
     fees: { agent: 0, inspection: 0, agreement: 0 }, totalMoveIn: row.rent,
@@ -136,8 +140,8 @@ function publicListing(row) {
 function publicVerification(row) { // NEVER includes full NIN or its hash
   if (!row) return null;
   const docs = db.prepare('SELECT id,kind,filename,mime,size FROM media WHERE verification_id=? ORDER BY id').all(row.id)
-    .map(m => ({ ...m, url: `/api/media/${m.id}` }));
-  return { id: row.id, userId: row.user_id, listingId: row.listing_id, fullName: row.full_name,
+    .map(m => ({ ...m, url: `/api/media/${m.id}`, isMain: m.id === row.main_media_id }));
+  return { id: row.id, mainMediaId: row.main_media_id || null, userId: row.user_id, listingId: row.listing_id, fullName: row.full_name,
     ninLast4: row.nin_last4, phoneConfirmed: !!row.phone_confirmed, consent: !!row.consent,
     status: row.status, documents: docs, createdAt: row.created_at, reviewedAt: row.reviewed_at };
 }
@@ -366,10 +370,17 @@ async function handle(req, res) {
       String(b.furnished || 'Unfurnished'), String(b.description || ''), String(b.phone || u.phone),
       String(b.ownerName || u.name), String(b.related || ''), now(), now());
     const id = Number(info.lastInsertRowid);
+    const savedMedia = [];
     for (const m of (Array.isArray(b.media) ? b.media : [])) {
-      try { saveMedia({ listingId: id, ownerId: u.id, kind: m.kind || 'photo', filename: m.filename, mime: m.mime, dataBase64: m.dataBase64 }); }
+      try { savedMedia.push(saveMedia({ listingId: id, ownerId: u.id, kind: m.kind || 'photo', filename: m.filename, mime: m.mime, dataBase64: m.dataBase64 })); }
       catch (e) { return err(res, 400, `media: ${e.message}`); }
     }
+    // mainMediaIndex points into the submitted media array; fall back to first photo
+    let mainMedia = null;
+    const idx = Number(b.mainMediaIndex);
+    if (Number.isInteger(idx) && savedMedia[idx] && savedMedia[idx].kind === 'photo') mainMedia = savedMedia[idx];
+    if (!mainMedia) mainMedia = savedMedia.find(m => m.kind === 'photo') || null;
+    if (mainMedia) db.prepare('UPDATE listings SET main_media_id=? WHERE id=?').run(mainMedia.id, id);
     return send(res, 201, { listing: publicListing(getListing(id)) });
   }
 
@@ -385,7 +396,21 @@ async function handle(req, res) {
       if (!canSeeListing(req, row)) return err(res, 403, 'not available');
     }
     if (!fs.existsSync(m.file_path)) return err(res, 404, 'file missing');
-    res.writeHead(200, { 'Content-Type': m.mime, 'Content-Length': m.size,
+    const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
+    if (range) {
+      let start = range[1] ? Number(range[1]) : 0;
+      let end = range[2] ? Number(range[2]) : m.size - 1;
+      if (start > end || start >= m.size) {
+        res.writeHead(416, { 'Content-Range': `bytes */${m.size}`, 'Access-Control-Allow-Origin': '*' });
+        return res.end();
+      }
+      end = Math.min(end, m.size - 1);
+      res.writeHead(206, { 'Content-Type': m.mime, 'Content-Length': end - start + 1,
+        'Content-Range': `bytes ${start}-${end}/${m.size}`, 'Accept-Ranges': 'bytes',
+        'Content-Disposition': `inline; filename="${m.filename}"`, 'Access-Control-Allow-Origin': '*' });
+      return fs.createReadStream(m.file_path, { start, end }).pipe(res);
+    }
+    res.writeHead(200, { 'Content-Type': m.mime, 'Content-Length': m.size, 'Accept-Ranges': 'bytes',
       'Content-Disposition': `inline; filename="${m.filename}"`, 'Access-Control-Allow-Origin': '*' });
     return fs.createReadStream(m.file_path).pipe(res);
   }
@@ -494,6 +519,11 @@ async function handle(req, res) {
       for (const [k, col] of Object.entries(fields)) {
         if (b[k] !== undefined) db.prepare(`UPDATE listings SET ${col}=?, updated_at=? WHERE id=?`)
           .run(k === 'rent' ? Number(b[k]) : String(b[k]), now(), id);
+      }
+      if (b.mainMediaId !== undefined) {
+        const m = db.prepare('SELECT * FROM media WHERE id=? AND listing_id=?').get(Number(b.mainMediaId), id);
+        if (!m || m.kind !== 'photo') return err(res, 400, 'mainMediaId must be a photo of this listing');
+        db.prepare('UPDATE listings SET main_media_id=?, updated_at=? WHERE id=?').run(m.id, now(), id);
       }
       return send(res, 200, { listing: publicListing(getListing(id)) });
     }

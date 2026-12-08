@@ -77,11 +77,18 @@ const tinyPng = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString(
     console.log('ok auth register/login/me');
 
     r = await call('POST', '/api/listings', { area: 'Amukoko', type: 'Self-contained', rent: 320000,
-      description: 'Test house', media: [{ kind: 'photo', filename: 'room.png', mime: 'image/png', dataBase64: tinyPng }] }, auth);
+      description: 'Test house', mainMediaIndex: 1, media: [
+        { kind: 'photo', filename: 'room.png', mime: 'image/png', dataBase64: tinyPng },
+        { kind: 'photo', filename: 'front.png', mime: 'image/png', dataBase64: tinyPng }] }, auth);
     assert.strictEqual(r.status, 201, JSON.stringify(r.json));
     const lid = r.json.listing.id;
     assert.strictEqual(r.json.listing.status, 'pending');
-    assert.strictEqual(r.json.listing.media.length, 1);
+    assert.strictEqual(r.json.listing.media.length, 2);
+    assert.strictEqual(r.json.listing.mainMediaId, r.json.listing.media[1].id, 'selected main picture stored');
+    assert.strictEqual(r.json.listing.media[1].isMain, true);
+    assert.strictEqual(r.json.listing.media[0].isMain, false);
+    r = await call('PATCH', `/api/listings/${lid}`, { mainMediaId: r.json.listing.media[0].id }, auth);
+    assert.strictEqual(r.json.listing.media[0].isMain, true, 'main picture can be changed');
     r = await call('GET', '/api/listings');
     assert.ok(!r.json.listings.some(l => l.id === lid), 'pending listing hidden from public');
     r = await call('GET', `/api/listings/${lid}`, undefined, auth);
