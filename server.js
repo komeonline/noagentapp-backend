@@ -157,6 +157,125 @@ function saveMedia({ listingId = null, verificationId = null, ownerId = null, ki
   return { id: Number(info.lastInsertRowid), kind, filename: safe, mime: mime || 'application/octet-stream',
     size: buf.length, url: `/api/media/${info.lastInsertRowid}` };
 }
+const ADMIN_HTML = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NoAgentApp Admin</title>
+<style>
+body{font-family:system-ui,-apple-system,Segoe UI,sans-serif;margin:0;background:#f6f7f4;color:#17251b}
+main{max-width:960px;margin:auto;padding:20px}h1{margin:0 0 6px}h2{margin-top:32px}
+.card{background:#fff;border:1px solid #dfe5dc;border-radius:14px;padding:16px;margin:12px 0;box-shadow:0 1px 4px #0001}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.muted{color:#657268}.err{color:#a11}.ok{color:#176b35}
+input{flex:1;min-width:220px;padding:12px;border:1px solid #b9c4b8;border-radius:10px;font-size:16px}
+button{padding:10px 16px;border:0;border-radius:10px;background:#14532d;color:#fff;font-weight:650;cursor:pointer}
+button.reject{background:#9b2226}button.secondary{background:#e8eee7;color:#17351f}button:disabled{opacity:.55}
+.meta{line-height:1.55;overflow-wrap:anywhere}.actions{display:flex;gap:10px;margin-top:14px;flex-wrap:wrap}
+a{color:#14532d;font-weight:650}.badge{display:inline-block;background:#e8eee7;border-radius:999px;padding:2px 9px;font-size:13px}
+</style></head><body><main>
+<h1>NoAgentApp Admin</h1>
+<p class="muted">Approve landlord listings and verifications. Your admin token stays only in this browser tab session.</p>
+<section class="card"><label for="token"><strong>Admin token</strong></label>
+<div class="row" style="margin-top:10px"><input id="token" type="password" autocomplete="off" placeholder="Paste admin token">
+<button id="connect">Connect</button><button id="clear" class="secondary">Clear token</button>
+<button id="refresh" class="secondary">Refresh</button></div>
+<p id="status" class="muted" role="status"></p></section>
+<h2>Pending listings <span id="listing-count" class="badge">0</span></h2><div id="listings"></div>
+<h2>Pending verifications <span id="verification-count" class="badge">0</span></h2><div id="verifications"></div>
+<h2>Open reports <span id="report-count" class="badge">0</span></h2><div id="reports"></div>
+</main><script>
+'use strict';
+var tokenInput=document.getElementById('token'),statusEl=document.getElementById('status');
+tokenInput.value=sessionStorage.getItem('noagent_admin_token')||'';
+function token(){return tokenInput.value.trim();}
+function esc(v){return String(v==null?'':v).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+function money(v){return '₦'+Number(v||0).toLocaleString('en-NG');}
+function setStatus(msg,cls){statusEl.textContent=msg;statusEl.className=cls||'muted';}
+async function api(path,opts){
+  opts=opts||{};opts.headers=Object.assign({'Content-Type':'application/json','X-Admin-Token':token()},opts.headers||{});
+  var r=await fetch(path,opts),data={};try{data=await r.json();}catch(e){}
+  if(!r.ok)throw new Error(data.error||('Request failed ('+r.status+')'));
+  return data;
+}
+async function viewMedia(id){
+  try{
+    var r=await fetch('/api/media/'+id,{headers:{'X-Admin-Token':token()}});
+    if(!r.ok)throw new Error('Could not open file ('+r.status+')');
+    var url=URL.createObjectURL(await r.blob());window.open(url,'_blank','noopener');
+    setTimeout(function(){URL.revokeObjectURL(url);},60000);
+  }catch(e){setStatus(e.message,'err');}
+}
+function mediaLinks(items){
+  if(!items||!items.length)return '<span class="muted">None</span>';
+  return items.map(function(m){return '<a href="#" data-media="'+m.id+'">'+esc(m.kind)+': '+esc(m.filename)+'</a>';}).join('<br>');
+}
+function actionButtons(kind,id){
+  return '<div class="actions"><button data-action="approve" data-kind="'+kind+'" data-id="'+id+'">Approve</button>'+
+  '<button class="reject" data-action="reject" data-kind="'+kind+'" data-id="'+id+'">Reject</button></div>';
+}
+function renderListings(items){
+  document.getElementById('listing-count').textContent=items.length;
+  document.getElementById('listings').innerHTML=items.length?items.map(function(l){
+    return '<article class="card"><strong>#'+l.id+' · '+esc(l.type)+' · '+esc(l.area)+'</strong>'+
+    '<div class="meta">Rent: '+money(l.rent)+'<br>Furnished: '+esc(l.furnished)+'<br>Owner: '+esc(l.ownerName)+
+    '<br>Phone: '+esc(l.phone)+'<br>Description: '+esc(l.description)+
+    (l.related?'<br>Related links/info: '+esc(l.related):'')+'<br>Media:<br>'+mediaLinks(l.media)+
+    '<br><span class="muted">Submitted '+esc(l.createdAt)+'</span></div>'+actionButtons('listings',l.id)+'</article>';
+  }).join(''):'<p class="muted">No pending listings.</p>';
+}
+function renderVerifications(items){
+  document.getElementById('verification-count').textContent=items.length;
+  document.getElementById('verifications').innerHTML=items.length?items.map(function(v){
+    return '<article class="card"><strong>#'+v.id+' · '+esc(v.fullName)+'</strong><div class="meta">'+
+    'NIN: ••••'+esc(v.ninLast4)+'<br>Listing: '+(v.listingId?'#'+v.listingId:'None')+
+    '<br>Phone confirmed: '+(v.phoneConfirmed?'Yes':'No')+'<br>Consent: '+(v.consent?'Yes':'No')+
+    '<br>Documents:<br>'+mediaLinks(v.documents)+'<br><span class="muted">Submitted '+esc(v.createdAt)+'</span></div>'+
+    actionButtons('verifications',v.id)+'</article>';
+  }).join(''):'<p class="muted">No pending verifications.</p>';
+}
+function renderReports(items){
+  var open=items.filter(function(r){return r.status==='open';});
+  document.getElementById('report-count').textContent=open.length;
+  document.getElementById('reports').innerHTML=open.length?open.map(function(r){
+    return '<article class="card"><strong>Report #'+r.id+' · Listing #'+r.listing_id+'</strong><div class="meta">'+
+    'Reason: '+esc(r.reason)+(r.details?'<br>Details: '+esc(r.details):'')+
+    '<br><span class="muted">Submitted '+esc(r.created_at)+'</span></div></article>';
+  }).join(''):'<p class="muted">No open reports.</p>';
+}
+async function load(){
+  if(!token()){setStatus('Enter the admin token to load pending items.');return;}
+  sessionStorage.setItem('noagent_admin_token',token());
+  setStatus('Loading…');
+  try{
+    var results=await Promise.all([
+      api('/api/admin/listings?status=pending'),
+      api('/api/admin/verifications?status=pending'),
+      api('/api/admin/reports')
+    ]);
+    renderListings(results[0].listings||[]);renderVerifications(results[1].verifications||[]);renderReports(results[2].reports||[]);
+    setStatus('Connected. Pending items loaded.','ok');
+  }catch(e){setStatus(e.message,'err');}
+}
+document.getElementById('connect').addEventListener('click',load);
+document.getElementById('refresh').addEventListener('click',load);
+document.getElementById('clear').addEventListener('click',function(){
+  sessionStorage.removeItem('noagent_admin_token');tokenInput.value='';
+  renderListings([]);renderVerifications([]);renderReports([]);setStatus('Token cleared from this tab session.');
+});
+document.addEventListener('click',async function(e){
+  var media=e.target.closest('[data-media]');
+  if(media){e.preventDefault();viewMedia(media.dataset.media);return;}
+  var btn=e.target.closest('[data-action]');if(!btn)return;
+  var action=btn.dataset.action,kind=btn.dataset.kind,id=btn.dataset.id;
+  if(!confirm(action==='approve'?'Approve this item?':'Reject this item?'))return;
+  btn.disabled=true;setStatus('Saving…');
+  try{
+    await api('/api/admin/'+kind+'/'+id+'/'+action,{method:'POST',body:'{}'});
+    setStatus('Saved.','ok');await load();
+  }catch(err){btn.disabled=false;setStatus(err.message,'err');}
+});
+if(token())load();
+</script></body></html>`;
+
 const getListing = id => db.prepare('SELECT * FROM listings WHERE id=?').get(id);
 const canSeeListing = (req, row) => row && (row.status === 'approved' || isAdmin(req) ||
   (authUser(req) && authUser(req).id === row.owner_id));
@@ -168,6 +287,14 @@ async function handle(req, res) {
   const q = url.searchParams;
   const seg = p.split('/').filter(Boolean);
   if (req.method === 'OPTIONS') return send(res, 204, {});
+
+  if (p === '/admin' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'" });
+    return res.end(ADMIN_HTML);
+  }
 
   if (p === '/' || p === '/health') {
     return send(res, 200, { ok: true, service: 'noagentapp-backend', time: now(),

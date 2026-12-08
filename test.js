@@ -35,6 +35,21 @@ const tinyPng = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString(
     assert.strictEqual(r.json.listings, 8, 'seeded 8 samples');
     console.log('ok health + seed');
 
+    const adminPage = await fetch(BASE + '/admin');
+    const adminHtml = await adminPage.text();
+    assert.strictEqual(adminPage.status, 200);
+    assert.match(adminPage.headers.get('content-type'), /text\/html/);
+    assert.ok(adminHtml.includes('NoAgentApp Admin'));
+    assert.ok(adminHtml.includes('sessionStorage'));
+    assert.ok(!adminHtml.includes('localStorage'), 'admin token must not use localStorage');
+    assert.ok(adminHtml.includes('/api/admin/listings?status=pending'));
+    assert.ok(adminHtml.includes('/api/admin/verifications?status=pending'));
+    assert.ok(adminHtml.includes('/api/admin/reports'));
+    assert.ok(adminHtml.includes('X-Admin-Token'));
+    assert.ok(adminHtml.includes('Approve') && adminHtml.includes('Reject'));
+    assert.ok(!adminHtml.includes('test-admin-token'), 'admin token must not be embedded in page');
+    console.log('ok admin page');
+
     r = await call('GET', '/api/listings?area=Ajegunle&maxRent=400000');
     assert.strictEqual(r.json.listings.length, 1);
     assert.strictEqual(r.json.listings[0].fees.agent, 0);
