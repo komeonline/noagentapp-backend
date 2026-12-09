@@ -54,6 +54,11 @@ const tinyPng = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString(
     assert.ok(adminHtml.includes('Delete listing'), 'admin page has delete buttons');
     assert.ok(adminHtml.includes('archived: hidden from the public'), 'admin delete asks archive confirm');
     assert.ok(adminHtml.includes('Removal requested'), 'admin page shows removal requests');
+    assert.ok(adminHtml.includes('removal-notice'), 'removal notice is highlighted');
+    assert.ok(adminHtml.includes('Decline removal'), 'admin page has decline removal button');
+    assert.ok(adminHtml.includes("'/decline-removal'"), 'decline button calls endpoint');
+    assert.ok(adminHtml.indexOf('removal-notice') < adminHtml.indexOf("'+removal+actions+'"),
+      'removal notice sits by the action/delete buttons');
     assert.ok(adminHtml.includes("api('/api/admin/listings/'+id,{method:'DELETE'})"), 'admin delete calls endpoint');
     assert.ok(adminHtml.includes('/api/admin/verifications?status=pending'));
     assert.ok(adminHtml.includes('/api/admin/reports'));
@@ -265,6 +270,23 @@ const tinyPng = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString(
     r = await call('GET', '/api/admin/listings', undefined, admin);
     assert.strictEqual(r.json.listings.find(l => l.id === lid).removalRequested, true,
       'admin sees removal request');
+    // Admin can decline removal: request cleared, listing stays approved/public.
+    r = await call('POST', `/api/admin/listings/${lid}/decline-removal`, {}, auth);
+    assert.strictEqual(r.status, 401, 'decline removal requires admin token');
+    r = await call('POST', `/api/admin/listings/${lid}/decline-removal`, {}, admin);
+    assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+    assert.strictEqual(r.json.listing.removalRequested, false, 'decline clears removal request');
+    assert.strictEqual(r.json.listing.removalReason, '');
+    assert.strictEqual(r.json.listing.status, 'approved', 'declined listing stays approved');
+    r = await call('GET', '/api/listings');
+    assert.ok(r.json.listings.some(l => l.id === lid), 'declined listing stays public');
+    r = await call('POST', '/api/admin/listings/999999/decline-removal', {}, admin);
+    assert.strictEqual(r.status, 404);
+    // Landlord can request again after a decline.
+    r = await call('POST', `/api/listings/${lid}/removal-request`, { action: 'removal' }, auth);
+    assert.strictEqual(r.status, 200);
+    assert.strictEqual(r.json.listing.removalRequested, true, 'can re-request after decline');
+    console.log('ok admin decline removal');
     r = await call('POST', `/api/listings/${lid}/removal-request`, { action: 'bogus' }, auth);
     assert.strictEqual(r.status, 400);
     r = await call('POST', `/api/listings/${lid}/removal-request`, { action: 'rented' }, auth);

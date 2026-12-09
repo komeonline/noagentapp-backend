@@ -189,6 +189,8 @@ input[type=checkbox]{flex:none;min-width:0;width:20px;height:20px;padding:0;acce
 .remember{display:flex;gap:8px;align-items:center;margin-top:12px;cursor:pointer}
 button{padding:10px 16px;border:0;border-radius:10px;background:#14532d;color:#fff;font-weight:650;cursor:pointer}
 button.reject,button.delete{background:#9b2226}button.secondary{background:#e8eee7;color:#17351f}button:disabled{opacity:.55}
+.removal-notice{margin-top:14px;padding:10px 12px;border:2px solid #b45309;border-radius:10px;background:#fef3c7;color:#7c2d12;font-weight:700}
+button.decline-removal{background:#b45309}
 .meta{line-height:1.55;overflow-wrap:anywhere}.actions{display:flex;gap:10px;margin-top:14px;flex-wrap:wrap}
 a{color:#14532d;font-weight:650}.badge{display:inline-block;background:#e8eee7;border-radius:999px;padding:2px 9px;font-size:13px}
 </style></head><body><main>
@@ -238,12 +240,15 @@ function actionButtons(kind,id){
   (kind==='listings'?'<button class="delete" data-action="delete" data-kind="listings" data-id="'+id+'">Delete listing</button>':'')+'</div>';
 }
 function listingCard(l,actions){
+  var removal=l.removalRequested?
+    '<div class="removal-notice">⚠️ Removal requested'+(l.removalReason?' ('+esc(l.removalReason)+')':'')+
+    ' — delete it below, or decline to keep the listing.</div>'+
+    '<div class="actions"><button class="decline-removal" data-action="decline-removal" data-kind="listings" data-id="'+l.id+'">Decline removal</button></div>':'';
   return '<article class="card"><strong>#'+l.id+' · '+esc(l.type)+' · '+esc(l.area)+'</strong> <span class="badge">'+esc(l.status)+(l.verified?' · verified':'')+'</span>'+
   '<div class="meta">Rent: '+money(l.rent)+'<br>Furnished: '+esc(l.furnished)+'<br>Owner: '+esc(l.ownerName)+
-    (l.removalRequested?'<br><strong>Removal requested</strong>'+(l.removalReason?' ('+esc(l.removalReason)+')':''):'')+
   '<br>Phone: '+esc(l.phone)+'<br>Description: '+esc(l.description)+
   (l.related?'<br>Related links/info: '+esc(l.related):'')+'<br>Media:<br>'+mediaLinks(l.media)+
-  '<br><span class="muted">Submitted '+esc(l.createdAt)+'</span></div>'+actions+'</article>';
+  '<br><span class="muted">Submitted '+esc(l.createdAt)+'</span></div>'+removal+actions+'</article>';
 }
 function renderAllListings(items){
   document.getElementById('all-listing-count').textContent=items.length;
@@ -311,10 +316,13 @@ document.addEventListener('click',async function(e){
   var action=btn.dataset.action,kind=btn.dataset.kind,id=btn.dataset.id;
   if(action==='delete'){
     if(!confirm('Delete this listing? It will be archived: hidden from the public, but the record is kept for admin.'))return;
+  }else if(action==='decline-removal'){
+    if(!confirm('Decline this removal request? The listing will stay as it is.'))return;
   }else if(!confirm(action==='approve'?'Approve this item?':'Reject this item?'))return;
   btn.disabled=true;setStatus(action==='delete'?'Archiving…':'Saving…');
   try{
     if(action==='delete')await api('/api/admin/listings/'+id,{method:'DELETE'});
+    else if(action==='decline-removal')await api('/api/admin/listings/'+id+'/decline-removal',{method:'POST',body:'{}'});
     else await api('/api/admin/'+kind+'/'+id+'/'+action,{method:'POST',body:'{}'});
     setStatus('Saved.','ok');await load();
   }catch(err){btn.disabled=false;setStatus(err.message,'err');}
@@ -521,6 +529,16 @@ async function handle(req, res) {
       if (!row) return err(res, 404, 'listing not found');
       archiveListing(id);
       return send(res, 200, { deleted: id, archived: true, listing: publicListing(getListing(id), req) });
+    }
+    const drm = p.match(/^\/api\/admin\/listings\/(\d+)\/decline-removal$/);
+    if (drm && req.method === 'POST') {
+      const id = Number(drm[1]);
+      const row = getListing(id);
+      if (!row) return err(res, 404, 'listing not found');
+      // Declining only clears the removal request; status/visibility unchanged.
+      db.prepare("UPDATE listings SET removal_requested_at=NULL, removal_reason='', updated_at=? WHERE id=?")
+        .run(now(), id);
+      return send(res, 200, { listing: publicListing(getListing(id), req) });
     }
     const m = p.match(/^\/api\/admin\/(listings|verifications)\/(\d+)\/(approve|reject)$/);
     if (m && req.method === 'POST') {
