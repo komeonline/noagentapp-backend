@@ -186,6 +186,24 @@ const tinyPng = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString(
     assert.strictEqual(r.json.listing.verified, true, 'legacy approve marks listing verified');
     console.log('ok verification auto-link + legacy approve links latest listing');
 
+    // Verified-owner carry-over: a new listing from an already-verified owner
+    // is verified at creation; approving the listing alone exposes contact,
+    // with no new pending verification needed.
+    r = await call('POST', '/api/listings', { area: 'Ajegunle', type: '1 bedroom', rent: 650000,
+      description: 'Carry-over target', phone: '+2348012345678' }, auth);
+    assert.strictEqual(r.status, 201, JSON.stringify(r.json));
+    const lid3 = r.json.listing.id;
+    assert.strictEqual(r.json.listing.verified, true, 'new listing inherits verified owner status');
+    r = await call('GET', '/api/admin/verifications?status=pending', undefined, admin);
+    assert.strictEqual(r.json.verifications.length, 0, 'no pending verification needed for verified owner');
+    r = await call('POST', `/api/admin/listings/${lid3}/approve`, {}, admin);
+    assert.strictEqual(r.json.listing.status, 'approved');
+    assert.strictEqual(r.json.listing.verified, true);
+    r = await call('GET', '/api/listings');
+    publicListing = r.json.listings.find(l => l.id === lid3);
+    assert.strictEqual(publicListing.phone, '+2348012345678', 'phone visible after listing approval alone');
+    console.log('ok verified owner carries over to new listings');
+
     r = await call('POST', `/api/listings/${lid}/inspections`,
       { name: 'Tenant One', phone: '+2348099999999', date: '2026-12-12' }, auth);
     assert.strictEqual(r.status, 201);

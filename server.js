@@ -63,6 +63,11 @@ CREATE TABLE IF NOT EXISTS reports(
   if (!cols.includes('removal_reason')) db.exec("ALTER TABLE listings ADD COLUMN removal_reason TEXT NOT NULL DEFAULT ''");
   if (!cols.includes('deleted_at')) db.exec('ALTER TABLE listings ADD COLUMN deleted_at TEXT');
 }
+// Verified-owner carry-over backfill: an owner with an approved verification
+// is verified for all their listings, including ones created before this fix
+// (e.g. an approved-but-unverified listing with no pending verification).
+db.exec(`UPDATE listings SET verified=1 WHERE verified=0 AND sample=0 AND status!='deleted'
+  AND owner_id IN (SELECT user_id FROM verifications WHERE status='approved')`);
 const now = () => new Date().toISOString();
 const sha256 = s => crypto.createHash('sha256').update(String(s)).digest('hex');
 function hashPassword(pw) {
@@ -148,6 +153,9 @@ function publicListing(row, req = null) {
 function latestListingForOwner(userId) {
   return db.prepare(`SELECT * FROM listings WHERE owner_id=? AND sample=0 AND status!='deleted'
     ORDER BY (status IN ('pending','approved')) DESC, verified ASC, id DESC LIMIT 1`).get(userId) || null;
+}
+function ownerIsVerified(userId) {
+  return !!db.prepare("SELECT 1 FROM verifications WHERE user_id=? AND status='approved' LIMIT 1").get(userId);
 }
 function publicVerification(row) { // NEVER includes full NIN or its hash
   if (!row) return null;
@@ -414,9 +422,9 @@ async function handle(req, res) {
     const rent = Number(b.rent);
     if (!b.area || !b.type || !rent || rent <= 0) return err(res, 400, 'area, type and positive rent required');
     const info = db.prepare(`INSERT INTO listings(owner_id,area,type,rent,furnished,description,phone,owner_name,related,status,verified,sample,created_at,updated_at)
-      VALUES(?,?,?,?,?,?,?,?,?,'pending',0,0,?,?)`).run(u.id, String(b.area), String(b.type), rent,
+      VALUES(?,?,?,?,?,?,?,?,?,'pending',?,0,?,?)`).run(u.id, String(b.area), String(b.type), rent,
       String(b.furnished || 'Unfurnished'), String(b.description || ''), String(b.phone || u.phone),
-      String(b.ownerName || u.name), String(b.related || ''), now(), now());
+      String(b.ownerName || u.name), String(b.related || ''), ownerIsVerified(u.id) ? 1 : 0, now(), now());
     const id = Number(info.lastInsertRowid);
     const savedMedia = [];
     for (const m of (Array.isArray(b.media) ? b.media : [])) {
@@ -556,8 +564,13 @@ async function handle(req, res) {
       let listingId = v.listing_id;
       if (!listingId) { const latest = latestListingForOwner(v.user_id); if (latest) listingId = latest.id; }
       db.prepare('UPDATE verifications SET status=?, reviewed_at=?, listing_id=? WHERE id=?').run(status, now(), listingId, id);
-      if (listingId) db.prepare('UPDATE listings SET verified=?, updated_at=? WHERE id=?')
-        .run(action === 'approve' ? 1 : 0, now(), listingId);
+      if (action === 'approve') {
+        // Verified owner: carry over to every current listing of this owner.
+        db.prepare("UPDATE listings SET verified=1, updated_at=? WHERE owner_id=? AND sample=0 AND status!='deleted'")
+          .run(now(), v.user_id);
+      } else if (listingId && !ownerIsVerified(v.user_id)) {
+        db.prepare('UPDATE listings SET verified=0, updated_at=? WHERE id=?').run(now(), listingId);
+      }
       return send(res, 200, { verification: publicVerification(db.prepare('SELECT * FROM verifications WHERE id=?').get(id)) });
     }
     return err(res, 404, 'admin route not found');
