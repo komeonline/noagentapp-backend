@@ -48,7 +48,6 @@ const tinyPng = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString(
     assert.ok(adminHtml.includes("localStorage.removeItem('noagent_admin_token')"), 'clear/uncheck removes remembered token');
     assert.ok(adminHtml.includes("sessionStorage.removeItem('noagent_admin_token')"), 'clear removes session token too');
     assert.ok(adminHtml.includes('if(token())load();'), 'saved token auto-connects on load');
-    assert.ok(adminHtml.includes('/api/admin/listings?status=pending'));
     assert.ok(adminHtml.includes('All listings'), 'admin page has all listings section');
     assert.ok(adminHtml.includes("api('/api/admin/listings')"), 'admin page loads all listings');
     assert.ok(adminHtml.includes('Delete listing'), 'admin page has delete buttons');
@@ -57,10 +56,15 @@ const tinyPng = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString(
     assert.ok(adminHtml.includes('removal-notice'), 'removal notice is highlighted');
     assert.ok(adminHtml.includes('Decline removal'), 'admin page has decline removal button');
     assert.ok(adminHtml.includes("'/decline-removal'"), 'decline button calls endpoint');
-    assert.ok(adminHtml.indexOf('removal-notice') < adminHtml.indexOf("'+removal+actions+'"),
-      'removal notice sits by the action/delete buttons');
     assert.ok(adminHtml.includes("api('/api/admin/listings/'+id,{method:'DELETE'})"), 'admin delete calls endpoint');
-    assert.ok(adminHtml.includes('/api/admin/verifications?status=pending'));
+    assert.ok(adminHtml.includes('Verification NOT submitted'), 'admin shows not-submitted verification clearly');
+    assert.ok(adminHtml.includes('Verification waiting'), 'admin shows pending verification clearly');
+    assert.ok(adminHtml.includes('Needs action'), 'unified queue tab');
+    assert.ok(adminHtml.includes('Waiting on landlord'), 'waiting tab');
+    assert.ok(adminHtml.includes('Approve both'), 'one-click approve both');
+    assert.ok(adminHtml.includes('/approve-both'), 'approve-both endpoint called');
+    assert.ok(adminHtml.includes('Reject property only') && adminHtml.includes('Reject landlord only'), 'separate reject options');
+    assert.ok(adminHtml.includes('Search name, phone, area'), 'admin search');
     assert.ok(adminHtml.includes('/api/admin/reports'));
     assert.ok(adminHtml.includes('X-Admin-Token'));
     assert.ok(adminHtml.includes('Approve') && adminHtml.includes('Reject'));
@@ -139,7 +143,10 @@ const tinyPng = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString(
     assert.ok(!r.text.includes(NIN));
     r = await call('GET', '/api/admin/listings?status=pending', undefined, admin);
     assert.strictEqual(r.json.listings.length, 1);
+    assert.strictEqual(r.json.listings[0].verificationStatus, 'pending', 'admin sees verification pending');
     assert.strictEqual(r.json.listings[0].phone, '+2348012345678', 'admin still sees phone');
+    r = await call('GET', '/api/listings');
+    assert.ok(r.json.listings.every(l => l.verificationStatus === null), 'public does not see verification status detail');
     // Listing approval alone is not enough to expose landlord contact.
     r = await call('POST', `/api/admin/listings/${lid}/approve`, {}, admin);
     assert.strictEqual(r.json.listing.status, 'approved');
@@ -203,6 +210,32 @@ const tinyPng = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString(
     publicListing = r.json.listings.find(l => l.id === lid3);
     assert.strictEqual(publicListing.phone, '+2348012345678', 'phone visible after listing approval alone');
     console.log('ok verified owner carries over to new listings');
+
+    // Admin verification status: brand-new owner who never submitted verification.
+    r = await call('POST', '/api/auth/register', { name: 'New Owner', phone: '+2348099999998', password: 'secret123' });
+    const authNew = { Authorization: 'Bearer ' + r.json.token };
+    r = await call('POST', '/api/listings', { area: 'Ajegunle', type: 'Self-contained', rent: 500000,
+      description: 'No verification yet', phone: '+2348099999998' }, authNew);
+    const lidNew = r.json.listing.id;
+    assert.strictEqual(r.json.listing.verificationStatus, 'not submitted', 'owner sees verification not submitted');
+    r = await call('POST', `/api/admin/listings/${lidNew}/approve`, {}, admin);
+    assert.strictEqual(r.json.listing.verificationStatus, 'not submitted', 'approved listing still shows verification not submitted');
+    assert.strictEqual(r.json.listing.verified, false);
+    console.log('ok admin verification status not submitted');
+
+    // Unified queue: approve both property + landlord verification in one call.
+    r = await call('POST', '/api/verifications', { listingId: lidNew, fullName: 'New Owner', nin: NIN,
+      phoneConfirmed: true, consent: true, documents: [] }, authNew);
+    assert.strictEqual(r.status, 201, JSON.stringify(r.json));
+    r = await call('GET', '/api/admin/listings', undefined, admin);
+    const queued = r.json.listings.find(l => l.id === lidNew);
+    assert.strictEqual(queued.verificationStatus, 'pending');
+    assert.ok(queued.verification && queued.verification.id, 'queue card carries verification summary');
+    r = await call('POST', `/api/admin/listings/${lidNew}/approve-both`, {}, admin);
+    assert.strictEqual(r.json.listing.status, 'approved');
+    assert.strictEqual(r.json.listing.verified, true, 'approve-both verifies owner');
+    assert.strictEqual(r.json.verification.status, 'approved');
+    console.log('ok approve both in one click');
 
     r = await call('POST', `/api/listings/${lid}/inspections`,
       { name: 'Tenant One', phone: '+2348099999999', date: '2026-12-12' }, auth);

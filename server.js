@@ -136,16 +136,37 @@ function issueToken(userId) {
   db.prepare('INSERT INTO sessions(token_hash,user_id,created_at) VALUES(?,?,?)').run(sha256(token), userId, now());
   return token;
 }
+function verificationStatusFor(row) {
+  if (row.verified) return 'approved';
+  if (!row.owner_id) return 'not submitted';
+  const rows = db.prepare('SELECT status FROM verifications WHERE user_id=? ORDER BY id DESC').all(row.owner_id);
+  if (!rows.length) return 'not submitted';
+  if (rows.some(r => r.status === 'pending')) return 'pending';
+  return rows[0].status; // rejected (approved would have set verified)
+}
+function verificationSummaryFor(row) {
+  if (!row.owner_id) return null;
+  const v = db.prepare(`SELECT * FROM verifications WHERE user_id=?
+    ORDER BY (status='pending') DESC, id DESC LIMIT 1`).get(row.owner_id);
+  if (!v) return null;
+  const docs = db.prepare('SELECT id,kind,filename,mime,size FROM media WHERE verification_id=? ORDER BY id').all(v.id)
+    .map(m => ({ ...m, url: `/api/media/${m.id}` }));
+  return { id: v.id, status: v.status, fullName: v.full_name, ninLast4: v.nin_last4,
+    phoneConfirmed: !!v.phone_confirmed, consent: !!v.consent, documents: docs, createdAt: v.created_at };
+}
 function publicListing(row, req = null) {
   if (!row) return null;
   const viewer = req ? authUser(req) : null;
   const contactVisible = (row.status === 'approved' && !!row.verified) ||
     (req && isAdmin(req)) || (viewer && viewer.id === row.owner_id);
+  const showVerification = (req && isAdmin(req)) || (viewer && viewer.id === row.owner_id);
   const media = db.prepare('SELECT id,kind,filename,mime,size FROM media WHERE listing_id=? AND private=0 ORDER BY id').all(row.id)
     .map(m => ({ ...m, url: `/api/media/${m.id}`, isMain: m.id === row.main_media_id }));
   return { id: row.id, mainMediaId: row.main_media_id || null, ownerId: row.owner_id, area: row.area, type: row.type, rent: row.rent,
     furnished: row.furnished, description: row.description, phone: contactVisible ? row.phone : null, ownerName: row.owner_name,
     related: row.related, status: row.status, verified: !!row.verified, sample: !!row.sample,
+    verificationStatus: showVerification ? verificationStatusFor(row) : null,
+    verification: showVerification ? verificationSummaryFor(row) : null,
     removalRequested: !!row.removal_requested_at, removalReason: row.removal_reason || '', deletedAt: row.deleted_at || null,
     fees: { agent: 0, inspection: 0, agreement: 0 }, totalMoveIn: row.rent,
     media, createdAt: row.created_at, updatedAt: row.updated_at };
@@ -201,6 +222,19 @@ button.reject,button.delete{background:#9b2226}button.secondary{background:#e8ee
 button.decline-removal{background:#b45309}
 .meta{line-height:1.55;overflow-wrap:anywhere}.actions{display:flex;gap:10px;margin-top:14px;flex-wrap:wrap}
 a{color:#14532d;font-weight:650}.badge{display:inline-block;background:#e8eee7;border-radius:999px;padding:2px 9px;font-size:13px}
+.badge.good{background:#dcfce7;color:#14532d;font-weight:700}.badge.warn{background:#fef3c7;color:#92400e;font-weight:700}
+.badge.bad{background:#fee2e2;color:#991b1b;font-weight:700}.verify-note{margin-top:8px;font-weight:650}
+.tabs{display:flex;gap:8px;flex-wrap:wrap;margin:18px 0 10px}
+.tabs button{width:auto;background:#e8eee7;color:#17351f;border-radius:999px}
+.tabs button.active{background:#14532d;color:#fff}
+#search{width:100%;margin-bottom:6px}
+.panels{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}
+@media(max-width:560px){.panels{grid-template-columns:1fr}}
+.panel{background:#f6f7f4;border:1px solid #e2e8e0;border-radius:12px;padding:12px;line-height:1.55}
+.panel b{display:block;margin-bottom:4px}
+details{margin-top:12px}summary{cursor:pointer;font-weight:700;color:#14532d}
+.pager{display:flex;gap:10px;align-items:center;justify-content:center;margin:16px 0}
+.pager button{width:auto}
 </style></head><body><main>
 <h1>NoAgentApp Admin</h1>
 <p class="muted">Approve landlord listings and verifications. Your admin token stays in this browser tab session, unless you choose to remember it on this device.</p>
@@ -210,10 +244,15 @@ a{color:#14532d;font-weight:650}.badge{display:inline-block;background:#e8eee7;b
 <button id="refresh" class="secondary">Refresh</button></div>
 <label class="remember" for="remember"><input id="remember" type="checkbox">Remember me on this device</label>
 <p id="status" class="muted" role="status"></p></section>
-<h2>Pending listings <span id="listing-count" class="badge">0</span></h2><div id="listings"></div>
-<h2>All listings <span id="all-listing-count" class="badge">0</span></h2><div id="all-listings"></div>
-<h2>Pending verifications <span id="verification-count" class="badge">0</span></h2><div id="verifications"></div>
-<h2>Open reports <span id="report-count" class="badge">0</span></h2><div id="reports"></div>
+<div class="tabs" id="tabs">
+<button data-tab="needs" class="active">Needs action <span id="count-needs">0</span></button>
+<button data-tab="waiting">Waiting on landlord <span id="count-waiting">0</span></button>
+<button data-tab="all">All listings <span id="count-all">0</span></button>
+<button data-tab="reports">Reports <span id="count-reports">0</span></button>
+</div>
+<input id="search" type="search" placeholder="Search name, phone, area, or listing #…">
+<div id="queue"></div>
+<div class="pager"><button id="prev-page" class="secondary">‹ Prev</button><span id="page-info" class="muted"></span><button id="next-page" class="secondary">Next ›</button></div>
 </main><script>
 'use strict';
 var tokenInput=document.getElementById('token'),rememberInput=document.getElementById('remember'),statusEl=document.getElementById('status');
@@ -242,99 +281,142 @@ function mediaLinks(items){
   if(!items||!items.length)return '<span class="muted">None</span>';
   return items.map(function(m){return '<a href="#" data-media="'+m.id+'">'+esc(m.kind)+': '+esc(m.filename)+'</a>';}).join('<br>');
 }
-function actionButtons(kind,id){
-  return '<div class="actions"><button data-action="approve" data-kind="'+kind+'" data-id="'+id+'">Approve</button>'+
-  '<button class="reject" data-action="reject" data-kind="'+kind+'" data-id="'+id+'">Reject</button>'+
-  (kind==='listings'?'<button class="delete" data-action="delete" data-kind="listings" data-id="'+id+'">Delete listing</button>':'')+'</div>';
-}
-function listingCard(l,actions){
-  var removal=l.removalRequested?
-    '<div class="removal-notice">⚠️ Removal requested'+(l.removalReason?' ('+esc(l.removalReason)+')':'')+
-    ' — delete it below, or decline to keep the listing.</div>'+
-    '<div class="actions"><button class="decline-removal" data-action="decline-removal" data-kind="listings" data-id="'+l.id+'">Decline removal</button></div>':'';
-  return '<article class="card"><strong>#'+l.id+' · '+esc(l.type)+' · '+esc(l.area)+'</strong> <span class="badge">'+esc(l.status)+(l.verified?' · verified':'')+'</span>'+
-  '<div class="meta">Rent: '+money(l.rent)+'<br>Furnished: '+esc(l.furnished)+'<br>Owner: '+esc(l.ownerName)+
-  '<br>Phone: '+esc(l.phone)+'<br>Description: '+esc(l.description)+
-  (l.related?'<br>Related links/info: '+esc(l.related):'')+'<br>Media:<br>'+mediaLinks(l.media)+
-  '<br><span class="muted">Submitted '+esc(l.createdAt)+'</span></div>'+removal+actions+'</article>';
-}
-function renderAllListings(items){
-  document.getElementById('all-listing-count').textContent=items.length;
-  document.getElementById('all-listings').innerHTML=items.length?items.map(function(l){
-    return listingCard(l,'<div class="actions"><button class="delete" data-action="delete" data-kind="listings" data-id="'+l.id+'">Delete listing</button></div>');
-  }).join(''):'<p class="muted">No listings.</p>';
-}
-function renderListings(items){
-  document.getElementById('listing-count').textContent=items.length;
-  document.getElementById('listings').innerHTML=items.length?items.map(function(l){
-    return listingCard(l,actionButtons('listings',l.id));
-  }).join(''):'<p class="muted">No pending listings.</p>';
-}
-function renderVerifications(items){
-  document.getElementById('verification-count').textContent=items.length;
-  document.getElementById('verifications').innerHTML=items.length?items.map(function(v){
-    return '<article class="card"><strong>#'+v.id+' · '+esc(v.fullName)+'</strong><div class="meta">'+
-    'NIN: ••••'+esc(v.ninLast4)+'<br>Listing: '+(v.listing?('#'+v.listing.id+' · '+esc(v.listing.type)+' · '+esc(v.listing.area)+' ('+esc(v.listing.status)+')'):(v.listingId?'#'+v.listingId:'None — will link to owner latest listing on approve'))+
-    '<br>Phone confirmed: '+(v.phoneConfirmed?'Yes':'No')+'<br>Consent: '+(v.consent?'Yes':'No')+
-    '<br>Documents:<br>'+mediaLinks(v.documents)+'<br><span class="muted">Submitted '+esc(v.createdAt)+'</span></div>'+
-    actionButtons('verifications',v.id)+'</article>';
-  }).join(''):'<p class="muted">No pending verifications.</p>';
-}
-function renderReports(items){
-  var open=items.filter(function(r){return r.status==='open';});
-  document.getElementById('report-count').textContent=open.length;
-  document.getElementById('reports').innerHTML=open.length?open.map(function(r){
-    return '<article class="card"><strong>Report #'+r.id+' · Listing #'+r.listing_id+'</strong><div class="meta">'+
-    'Reason: '+esc(r.reason)+(r.details?'<br>Details: '+esc(r.details):'')+
-    '<br><span class="muted">Submitted '+esc(r.created_at)+'</span></div></article>';
-  }).join(''):'<p class="muted">No open reports.</p>';
-}
+var allListings=[],allReports=[],activeTab='needs',page=1,query='';
+var PAGE_SIZE=20;
+function vsOf(l){return l.verificationStatus||(l.verified?'approved':'not submitted');}
+function isNeeds(l){return !l.sample&&l.status!=='deleted'&&(vsOf(l)==='pending'||(l.status==='pending'&&l.verified)||l.removalRequested);}
+function isWaiting(l){return !l.sample&&l.status!=='deleted'&&!l.verified&&(vsOf(l)==='not submitted'||vsOf(l)==='rejected');}
+function tabItems(){
+ var items;
+ if(activeTab==='needs')items=allListings.filter(isNeeds).sort(function(a,b){return String(a.createdAt).localeCompare(String(b.createdAt));});
+ else if(activeTab==='waiting')items=allListings.filter(isWaiting).sort(function(a,b){return String(a.createdAt).localeCompare(String(b.createdAt));});
+ else if(activeTab==='all')items=allListings.slice();
+ else items=allReports.filter(function(r){return r.status==='open';});
+ if(query&&activeTab!=='reports'){
+  var q=query.toLowerCase();
+  items=items.filter(function(l){return ('#'+l.id+' '+l.ownerName+' '+l.phone+' '+l.area+' '+l.type).toLowerCase().indexOf(q)>-1;});
+ }
+ return items;}
+function propertyPanel(l){
+ var label=l.status==='approved'?'✓ Approved':l.status==='pending'?'⏳ Awaiting approval':esc(l.status);
+ var cls=l.status==='approved'?'ok':l.status==='pending'?'':'err';
+ var photos=(l.media||[]).filter(function(m){return m.kind==='photo';}).length;
+ var videos=(l.media||[]).filter(function(m){return m.kind==='video';}).length;
+ return '<div class="panel"><b>Property</b><span class="'+cls+'" style="font-weight:700">'+label+'</span><br>'+
+ '<span class="muted">'+photos+' photo(s) · '+videos+' video(s) · '+esc(l.furnished)+'</span></div>';}
+function landlordPanel(l){
+ var vs=vsOf(l),v=l.verification;
+ var label=vs==='approved'?'✓ Already verified':vs==='pending'?'⏳ Verification waiting':
+  vs==='rejected'?'✗ Verification rejected':'⚠️ Verification NOT submitted';
+ var cls=vs==='approved'?'ok':vs==='pending'?'':'err';
+ var extra=v?'<br><span class="muted">'+esc(v.fullName)+' · NIN ••••'+esc(v.ninLast4)+
+  ' · phone '+(v.phoneConfirmed?'confirmed':'not confirmed')+' · '+(v.documents?v.documents.length:0)+' document(s)</span>':
+  '<br><span class="muted">Owner must complete landlord verification in the app.</span>';
+ return '<div class="panel"><b>Landlord</b><span class="'+cls+'" style="font-weight:700">'+label+'</span>'+extra+'</div>';}
+function rejectMenu(l){
+ var v=l.verification;
+ var landlord=(v&&v.status==='pending')?'<button class="reject" data-action="reject" data-kind="verifications" data-id="'+v.id+'">Reject landlord only</button>':'';
+ var both=(v&&v.status==='pending')?'<button class="reject" data-action="reject-both" data-id="'+l.id+'" data-vid="'+v.id+'">Reject both</button>':'';
+ return '<details><summary>Reject…</summary><div class="actions">'+
+ '<button class="reject" data-action="reject" data-kind="listings" data-id="'+l.id+'">Reject property only</button>'+landlord+both+'</div></details>';}
+function listingCard(l){
+ var removal=l.removalRequested?
+  '<div class="removal-notice">⚠️ Removal requested'+(l.removalReason?' ('+esc(l.removalReason)+')':'')+
+  ' — delete it below, or decline to keep the listing.</div>':'';
+ var actions='';
+ if(activeTab==='needs'&&!l.removalRequested){
+  if(vsOf(l)==='pending')actions='<button data-action="approve-both" data-id="'+l.id+'">Approve both</button>';
+  else if(l.status==='pending'&&l.verified)actions='<button data-action="approve" data-kind="listings" data-id="'+l.id+'">Approve listing</button>';
+ }
+ if(activeTab==='waiting'&&l.status==='pending')
+  actions='<button class="secondary" data-action="approve" data-kind="listings" data-id="'+l.id+'">Approve listing only</button>';
+ if(l.removalRequested)
+  actions='<button class="decline-removal" data-action="decline-removal" data-kind="listings" data-id="'+l.id+'">Decline removal</button>';
+ var v=l.verification;
+ var details='<details><summary>View details</summary><div class="meta" style="margin-top:8px">'+
+  'Phone: '+esc(l.phone)+'<br>Description: '+esc(l.description)+
+  (l.related?'<br>Related links/info: '+esc(l.related):'')+
+  '<br>Property media:<br>'+mediaLinks(l.media)+
+  (v?'<br>Verification documents:<br>'+mediaLinks(v.documents)+
+   '<br>Consent: '+(v.consent?'Yes':'No'):'')+
+  '<br><span class="muted">Submitted '+esc(l.createdAt)+'</span></div>'+
+  '<div class="actions"><button class="delete" data-action="delete" data-kind="listings" data-id="'+l.id+'">Delete listing</button></div></details>';
+ return '<article class="card"><strong>#'+l.id+' · '+esc(l.type)+' · '+esc(l.area)+'</strong>'+
+ '<div class="meta">'+money(l.rent)+'/year · Owner: '+esc(l.ownerName)+
+ ' · <span class="muted">submitted '+esc(String(l.createdAt).slice(0,10))+'</span></div>'+
+ '<div class="panels">'+propertyPanel(l)+landlordPanel(l)+'</div>'+removal+
+ (actions?'<div class="actions">'+actions+'</div>':'')+
+ (activeTab==='needs'||activeTab==='waiting'?rejectMenu(l):'')+details+'</article>';}
+function reportCard(r){
+ return '<article class="card"><strong>Report #'+r.id+' · Listing #'+r.listing_id+'</strong><div class="meta">'+
+ 'Reason: '+esc(r.reason)+(r.details?'<br>Details: '+esc(r.details):'')+
+ '<br><span class="muted">Submitted '+esc(r.created_at)+'</span></div></article>';}
+function render(){
+ document.getElementById('count-needs').textContent=allListings.filter(isNeeds).length;
+ document.getElementById('count-waiting').textContent=allListings.filter(isWaiting).length;
+ document.getElementById('count-all').textContent=allListings.length;
+ document.getElementById('count-reports').textContent=allReports.filter(function(r){return r.status==='open';}).length;
+ document.querySelectorAll('#tabs button').forEach(function(b){b.classList.toggle('active',b.dataset.tab===activeTab);});
+ var items=tabItems();
+ var pages=Math.max(1,Math.ceil(items.length/PAGE_SIZE));
+ if(page>pages)page=pages;
+ var slice=items.slice((page-1)*PAGE_SIZE,page*PAGE_SIZE);
+ var empty=activeTab==='needs'?'Nothing needs action. 🎉':activeTab==='waiting'?'Nobody is waiting on landlord verification.':
+  activeTab==='reports'?'No open reports.':'No listings.';
+ document.getElementById('queue').innerHTML=slice.length?
+  slice.map(function(x){return activeTab==='reports'?reportCard(x):listingCard(x);}).join(''):
+  '<p class="muted">'+empty+'</p>';
+ document.getElementById('page-info').textContent=items.length?('Page '+page+' of '+pages+' · '+items.length+' item(s), oldest first'):'';
+ document.getElementById('prev-page').disabled=page<=1;
+ document.getElementById('next-page').disabled=page>=pages;}
 async function load(){
-  if(!token()){setStatus('Enter the admin token to load pending items.');return;}
-  if(rememberInput.checked){localStorage.setItem('noagent_admin_token',token());sessionStorage.removeItem('noagent_admin_token');}
-  else{localStorage.removeItem('noagent_admin_token');sessionStorage.setItem('noagent_admin_token',token());}
-  setStatus('Loading…');
-  try{
-    var results=await Promise.all([
-      api('/api/admin/listings?status=pending'),
-      api('/api/admin/verifications?status=pending'),
-      api('/api/admin/reports'),
-      api('/api/admin/listings')
-    ]);
-    renderListings(results[0].listings||[]);renderVerifications(results[1].verifications||[]);renderReports(results[2].reports||[]);renderAllListings(results[3].listings||[]);
-    setStatus('Connected. Pending items loaded.','ok');
-  }catch(e){setStatus(e.message,'err');}
-}
+ if(!token()){setStatus('Enter the admin token to load pending items.');return;}
+ if(rememberInput.checked){localStorage.setItem('noagent_admin_token',token());sessionStorage.removeItem('noagent_admin_token');}
+ else{localStorage.removeItem('noagent_admin_token');sessionStorage.setItem('noagent_admin_token',token());}
+ setStatus('Loading…');
+ try{
+  var results=await Promise.all([api('/api/admin/listings'),api('/api/admin/reports')]);
+  allListings=results[0].listings||[];allReports=results[1].reports||[];
+  render();setStatus('Connected. Review queue loaded.','ok');
+ }catch(e){setStatus(e.message,'err');}}
 document.getElementById('connect').addEventListener('click',load);
 document.getElementById('refresh').addEventListener('click',load);
+document.getElementById('tabs').addEventListener('click',function(e){
+ var b=e.target.closest('[data-tab]');if(!b)return;
+ activeTab=b.dataset.tab;page=1;render();});
+document.getElementById('search').addEventListener('input',function(e){query=e.target.value.trim();page=1;render();});
+document.getElementById('prev-page').addEventListener('click',function(){if(page>1){page--;render();window.scrollTo(0,0);}});
+document.getElementById('next-page').addEventListener('click',function(){page++;render();window.scrollTo(0,0);});
 rememberInput.addEventListener('change',function(){
-  if(!token())return;
-  if(rememberInput.checked){localStorage.setItem('noagent_admin_token',token());sessionStorage.removeItem('noagent_admin_token');}
-  else{localStorage.removeItem('noagent_admin_token');sessionStorage.setItem('noagent_admin_token',token());}
-});
+ if(!token())return;
+ if(rememberInput.checked){localStorage.setItem('noagent_admin_token',token());sessionStorage.removeItem('noagent_admin_token');}
+ else{localStorage.removeItem('noagent_admin_token');sessionStorage.setItem('noagent_admin_token',token());}});
 document.getElementById('clear').addEventListener('click',function(){
-  localStorage.removeItem('noagent_admin_token');sessionStorage.removeItem('noagent_admin_token');
-  tokenInput.value='';rememberInput.checked=false;
-  renderListings([]);renderAllListings([]);renderVerifications([]);renderReports([]);setStatus('Token cleared from this device.');
-});
+ localStorage.removeItem('noagent_admin_token');sessionStorage.removeItem('noagent_admin_token');
+ tokenInput.value='';rememberInput.checked=false;
+ allListings=[];allReports=[];render();setStatus('Token cleared from this device.');});
 document.addEventListener('click',async function(e){
-  var media=e.target.closest('[data-media]');
-  if(media){e.preventDefault();viewMedia(media.dataset.media);return;}
-  var btn=e.target.closest('[data-action]');if(!btn)return;
-  var action=btn.dataset.action,kind=btn.dataset.kind,id=btn.dataset.id;
-  if(action==='delete'){
-    if(!confirm('Delete this listing? It will be archived: hidden from the public, but the record is kept for admin.'))return;
-  }else if(action==='decline-removal'){
-    if(!confirm('Decline this removal request? The listing will stay as it is.'))return;
-  }else if(!confirm(action==='approve'?'Approve this item?':'Reject this item?'))return;
-  btn.disabled=true;setStatus(action==='delete'?'Archiving…':'Saving…');
-  try{
-    if(action==='delete')await api('/api/admin/listings/'+id,{method:'DELETE'});
-    else if(action==='decline-removal')await api('/api/admin/listings/'+id+'/decline-removal',{method:'POST',body:'{}'});
-    else await api('/api/admin/'+kind+'/'+id+'/'+action,{method:'POST',body:'{}'});
-    setStatus('Saved.','ok');await load();
-  }catch(err){btn.disabled=false;setStatus(err.message,'err');}
-});
+ var media=e.target.closest('[data-media]');
+ if(media){e.preventDefault();viewMedia(media.dataset.media);return;}
+ var btn=e.target.closest('[data-action]');if(!btn)return;
+ var action=btn.dataset.action,kind=btn.dataset.kind,id=btn.dataset.id;
+ var confirmText=action==='delete'?'Delete this listing? It will be archived: hidden from the public, but the record is kept for admin.':
+  action==='decline-removal'?'Decline this removal request? The listing will stay as it is.':
+  action==='approve-both'?'Approve both the property and the landlord verification?':
+  action==='reject-both'?'Reject both the property and the landlord verification?':
+  action==='approve'?'Approve this item?':'Reject this item?';
+ if(!confirm(confirmText))return;
+ btn.disabled=true;setStatus(action==='delete'?'Archiving…':'Saving…');
+ try{
+  if(action==='delete')await api('/api/admin/listings/'+id,{method:'DELETE'});
+  else if(action==='decline-removal')await api('/api/admin/listings/'+id+'/decline-removal',{method:'POST',body:'{}'});
+  else if(action==='approve-both')await api('/api/admin/listings/'+id+'/approve-both',{method:'POST',body:'{}'});
+  else if(action==='reject-both'){
+   await api('/api/admin/listings/'+id+'/reject',{method:'POST',body:'{}'});
+   await api('/api/admin/verifications/'+btn.dataset.vid+'/reject',{method:'POST',body:'{}'});}
+  else await api('/api/admin/'+kind+'/'+id+'/'+action,{method:'POST',body:'{}'});
+  setStatus('Saved.','ok');await load();
+ }catch(err){btn.disabled=false;setStatus(err.message,'err');}});
 if(token())load();
 </script></body></html>`;
 
@@ -547,6 +629,25 @@ async function handle(req, res) {
       db.prepare("UPDATE listings SET removal_requested_at=NULL, removal_reason='', updated_at=? WHERE id=?")
         .run(now(), id);
       return send(res, 200, { listing: publicListing(getListing(id), req) });
+    }
+    const abm = p.match(/^\/api\/admin\/listings\/(\d+)\/approve-both$/);
+    if (abm && req.method === 'POST') {
+      const id = Number(abm[1]);
+      const existing = getListing(id);
+      if (!existing) return err(res, 404, 'listing not found');
+      if (existing.status === 'deleted') return err(res, 409, 'listing is archived/deleted');
+      // One click: approve the property and the landlord's pending verification.
+      db.prepare("UPDATE listings SET status='approved', updated_at=? WHERE id=?").run(now(), id);
+      const v = existing.owner_id ? db.prepare(
+        "SELECT * FROM verifications WHERE user_id=? AND status='pending' ORDER BY id DESC LIMIT 1").get(existing.owner_id) : null;
+      if (v) {
+        db.prepare("UPDATE verifications SET status='approved', reviewed_at=?, listing_id=? WHERE id=?")
+          .run(now(), v.listing_id || id, v.id);
+        db.prepare("UPDATE listings SET verified=1, updated_at=? WHERE owner_id=? AND sample=0 AND status!='deleted'")
+          .run(now(), existing.owner_id);
+      }
+      return send(res, 200, { listing: publicListing(getListing(id), req),
+        verification: v ? publicVerification(db.prepare('SELECT * FROM verifications WHERE id=?').get(v.id)) : null });
     }
     const m = p.match(/^\/api\/admin\/(listings|verifications)\/(\d+)\/(approve|reject)$/);
     if (m && req.method === 'POST') {
