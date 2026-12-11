@@ -92,7 +92,7 @@ const tinyPng = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString(
     console.log('ok auth register/login/me');
 
     r = await call('POST', '/api/listings', { area: 'Amukoko', type: 'Self-contained', rent: 320000,
-      description: 'Test house', developmentStage: 'Under Construction', furnished: 'Furnished',
+      description: 'Test house', agreementFee: 25000, developmentStage: 'Under Construction', furnished: 'Furnished',
       bedrooms: 2, bathrooms: 2, floorLevel: '1st Floor', parkingSpaces: 1,
       waterSupply: 'Borehole', electricity: 'Prepaid Meter', features: ['Tiled Floors', 'POP Ceiling'],
       mainMediaIndex: 1, media: [
@@ -117,6 +117,10 @@ const tinyPng = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString(
     assert.ok(rBeds.json.listings.length && rBeds.json.listings.every(l => l.bedrooms === 2), 'bedrooms filter');
     assert.ok(rBeds.json.listings.some(l => l.title === '2 Bedroom Flat'), 'combined title from type + bedrooms');
     console.log('ok property type + bedrooms');
+    assert.strictEqual(r.json.listing.agreementFee, 25000);
+    assert.strictEqual(r.json.listing.fees.agreement, 25000);
+    assert.strictEqual(r.json.listing.totalMoveIn, r.json.listing.rent + 25000);
+    console.log('ok agreement fee in total move-in');
     r = await call('PATCH', `/api/listings/${lid}`, { mainMediaId: r.json.listing.media[0].id }, auth);
     assert.strictEqual(r.json.listing.media[0].isMain, true, 'main picture can be changed');
     r = await call('GET', '/api/listings');

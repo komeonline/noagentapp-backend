@@ -70,6 +70,7 @@ CREATE TABLE IF NOT EXISTS reports(
   if (!cols.includes('water_supply')) db.exec("ALTER TABLE listings ADD COLUMN water_supply TEXT NOT NULL DEFAULT ''");
   if (!cols.includes('electricity')) db.exec("ALTER TABLE listings ADD COLUMN electricity TEXT NOT NULL DEFAULT ''");
   if (!cols.includes('features')) db.exec("ALTER TABLE listings ADD COLUMN features TEXT NOT NULL DEFAULT '[]'");
+  if (!cols.includes('agreement_fee')) db.exec('ALTER TABLE listings ADD COLUMN agreement_fee INTEGER NOT NULL DEFAULT 0');
   const mediaCols = db.prepare('PRAGMA table_info(media)').all().map(c => c.name);
   if (!mediaCols.includes('category')) db.exec("ALTER TABLE media ADD COLUMN category TEXT NOT NULL DEFAULT ''");
 }
@@ -205,7 +206,8 @@ function publicListing(row, req = null) {
     verificationStatus: showVerification ? verificationStatusFor(row) : null,
     verification: showVerification ? verificationSummaryFor(row) : null,
     removalRequested: !!row.removal_requested_at, removalReason: row.removal_reason || '', deletedAt: row.deleted_at || null,
-    fees: { agent: 0, inspection: 0, agreement: 0 }, totalMoveIn: row.rent,
+    agreementFee: row.agreement_fee || 0,
+    fees: { agent: 0, inspection: 0, agreement: row.agreement_fee || 0 }, totalMoveIn: row.rent + (row.agreement_fee || 0),
     media, createdAt: row.created_at, updatedAt: row.updated_at };
 }
 function latestListingForOwner(userId) {
@@ -380,7 +382,7 @@ function listingCard(l){
   '<br><span class="muted">Submitted '+esc(l.createdAt)+'</span></div>'+
   '<div class="actions"><button class="delete" data-action="delete" data-kind="listings" data-id="'+l.id+'">Delete listing</button></div></details>';
  return '<article class="card"><strong>#'+l.id+' · '+esc(l.title||l.type)+' · '+esc(l.area)+'</strong>'+
- '<div class="meta">'+money(l.rent)+'/year · Owner: '+esc(l.ownerName)+
+ '<div class="meta">'+money(l.rent)+'/year'+(l.agreementFee?' · Agreement fee: '+money(l.agreementFee)+' · Total move-in: '+money(l.totalMoveIn):'')+' · Owner: '+esc(l.ownerName)+
  ' · <span class="muted">submitted '+esc(String(l.createdAt).slice(0,10))+'</span></div>'+
  '<div class="panels">'+propertyPanel(l)+landlordPanel(l)+'</div>'+removal+
  (actions?'<div class="actions">'+actions+'</div>':'')+
@@ -555,13 +557,14 @@ async function handle(req, res) {
     if (propertyType === 'Single room') propertyType = 'Single Room';
     if (!PROPERTY_TYPES.includes(propertyType)) propertyType = 'Flat / Apartment';
     if (bedrooms == null && ['Self-Contained','Single Room'].includes(propertyType)) bedrooms = 1;
-    const info = db.prepare(`INSERT INTO listings(owner_id,area,type,rent,furnished,description,phone,owner_name,related,status,verified,sample,created_at,updated_at,development_stage,bedrooms,bathrooms,floor_level,parking_spaces,water_supply,electricity,features)
-      VALUES(?,?,?,?,?,?,?,?,?,'pending',?,0,?,?,?,?,?,?,?,?,?,?)`).run(u.id, String(b.area), propertyType, rent,
+    const info = db.prepare(`INSERT INTO listings(owner_id,area,type,rent,furnished,description,phone,owner_name,related,status,verified,sample,created_at,updated_at,development_stage,bedrooms,bathrooms,floor_level,parking_spaces,water_supply,electricity,features,agreement_fee)
+      VALUES(?,?,?,?,?,?,?,?,?,'pending',?,0,?,?,?,?,?,?,?,?,?,?,?)`).run(u.id, String(b.area), propertyType, rent,
       furnishing, String(b.description || ''), String(b.phone || u.phone),
       String(b.ownerName || u.name), String(b.related || ''), ownerIsVerified(u.id) ? 1 : 0, now(), now(),
       stage, bedrooms, numOrNull(b.bathrooms), String(b.floorLevel || '').slice(0, 40),
       numOrNull(b.parkingSpaces), String(b.waterSupply || '').slice(0, 60),
-      String(b.electricity || '').slice(0, 60), JSON.stringify(features));
+      String(b.electricity || '').slice(0, 60), JSON.stringify(features),
+      Math.max(0, Math.round(Number(b.agreementFee) || 0)));
     const id = Number(info.lastInsertRowid);
     const savedMedia = [];
     for (const m of (Array.isArray(b.media) ? b.media : [])) {
