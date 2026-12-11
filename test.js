@@ -112,6 +112,11 @@ const tinyPng = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString(
     assert.strictEqual(r.json.listing.media[0].category, 'Living Room');
     assert.strictEqual(r.json.listing.media[1].category, 'Exterior / Front Elevation');
     console.log('ok uniform fields + photo categories');
+    assert.strictEqual(r.json.listing.type, 'Self-Contained', 'legacy type normalized');
+    const rBeds = await call('GET', '/api/listings?bedrooms=2');
+    assert.ok(rBeds.json.listings.length && rBeds.json.listings.every(l => l.bedrooms === 2), 'bedrooms filter');
+    assert.ok(rBeds.json.listings.some(l => l.title === '2 Bedroom Flat'), 'combined title from type + bedrooms');
+    console.log('ok property type + bedrooms');
     r = await call('PATCH', `/api/listings/${lid}`, { mainMediaId: r.json.listing.media[0].id }, auth);
     assert.strictEqual(r.json.listing.media[0].isMain, true, 'main picture can be changed');
     r = await call('GET', '/api/listings');

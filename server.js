@@ -113,6 +113,24 @@ if (db.prepare('SELECT COUNT(*) c FROM listings').get().c === 0) {
     VALUES(NULL,?,?,?,?,?,?,?,'approved',1,1,?,?)`);
   for (const s of seed) ins.run(...s, now(), now());
 }
+// Property Type describes the building; Bedrooms is the room count.
+// Convert legacy types like "2 bedroom" -> Flat / Apartment with bedrooms=2.
+const PROPERTY_TYPES = ['Single Room','Self-Contained','Flat / Apartment','Duplex','Bungalow',
+  'Terrace House','Semi-Detached House','Detached House',"Boys' Quarters"];
+db.exec(`UPDATE listings SET bedrooms=1 WHERE type='1 bedroom' AND bedrooms IS NULL;
+  UPDATE listings SET bedrooms=2 WHERE type='2 bedroom' AND bedrooms IS NULL;
+  UPDATE listings SET type='Flat / Apartment' WHERE type IN ('1 bedroom','2 bedroom');
+  UPDATE listings SET type='Self-Contained' WHERE type='Self-contained';
+  UPDATE listings SET type='Single Room' WHERE type='Single room';
+  UPDATE listings SET bedrooms=1 WHERE type IN ('Self-Contained','Single Room') AND bedrooms IS NULL;`);
+function listingTitle(row) {
+  const type = row.type || 'Property';
+  if (row.bedrooms && !['Single Room','Self-Contained'].includes(type)) {
+    const short = type === 'Flat / Apartment' ? 'Flat' : type;
+    return `${row.bedrooms} Bedroom ${short}`;
+  }
+  return type;
+}
 
 // ---- helpers ----
 function send(res, code, obj) {
@@ -176,7 +194,7 @@ function publicListing(row, req = null) {
   const showVerification = (req && isAdmin(req)) || (viewer && viewer.id === row.owner_id);
   const media = db.prepare('SELECT id,kind,filename,mime,size,category FROM media WHERE listing_id=? AND private=0 ORDER BY id').all(row.id)
     .map(m => ({ ...m, url: `/api/media/${m.id}`, isMain: m.id === row.main_media_id }));
-  return { id: row.id, mainMediaId: row.main_media_id || null, ownerId: row.owner_id, area: row.area, type: row.type, rent: row.rent,
+  return { id: row.id, title: listingTitle(row), mainMediaId: row.main_media_id || null, ownerId: row.owner_id, area: row.area, type: row.type, rent: row.rent,
     furnished: row.furnished, developmentStage: row.development_stage || 'Completed',
     bedrooms: row.bedrooms, bathrooms: row.bathrooms, floorLevel: row.floor_level || '',
     parkingSpaces: row.parking_spaces, waterSupply: row.water_supply || '',
@@ -361,7 +379,7 @@ function listingCard(l){
    '<br>Consent: '+(v.consent?'Yes':'No'):'')+
   '<br><span class="muted">Submitted '+esc(l.createdAt)+'</span></div>'+
   '<div class="actions"><button class="delete" data-action="delete" data-kind="listings" data-id="'+l.id+'">Delete listing</button></div></details>';
- return '<article class="card"><strong>#'+l.id+' · '+esc(l.type)+' · '+esc(l.area)+'</strong>'+
+ return '<article class="card"><strong>#'+l.id+' · '+esc(l.title||l.type)+' · '+esc(l.area)+'</strong>'+
  '<div class="meta">'+money(l.rent)+'/year · Owner: '+esc(l.ownerName)+
  ' · <span class="muted">submitted '+esc(String(l.createdAt).slice(0,10))+'</span></div>'+
  '<div class="panels">'+propertyPanel(l)+landlordPanel(l)+'</div>'+removal+
@@ -510,6 +528,8 @@ async function handle(req, res) {
     if (q.get('area')) { where.push('area=?'); args.push(q.get('area')); }
     if (q.get('type')) { where.push('type=?'); args.push(q.get('type')); }
     if (q.get('furnished')) { where.push('furnished=?'); args.push(q.get('furnished')); }
+    if (q.get('bedrooms')) { const bn = Number(q.get('bedrooms'));
+      if (bn >= 5) { where.push('bedrooms>=5'); } else { where.push('bedrooms=?'); args.push(bn); } }
     if (q.get('maxRent')) { where.push('rent<=?'); args.push(Number(q.get('maxRent'))); }
     if (q.get('minRent')) { where.push('rent>=?'); args.push(Number(q.get('minRent'))); }
     if (q.get('q')) { where.push('(description LIKE ? OR area LIKE ? OR type LIKE ?)');
@@ -527,11 +547,19 @@ async function handle(req, res) {
     const furnishing = ['Furnished', 'Unfurnished'].includes(b.furnished) ? b.furnished : 'Unfurnished';
     const numOrNull = v => { const n = Number(v); return Number.isFinite(n) && n >= 0 && v !== '' && v != null ? Math.round(n) : null; };
     const features = (Array.isArray(b.features) ? b.features : []).map(f => String(f).slice(0, 60)).slice(0, 30);
+    let propertyType = String(b.type);
+    let bedrooms = numOrNull(b.bedrooms);
+    if (propertyType === '1 bedroom') { propertyType = 'Flat / Apartment'; if (bedrooms == null) bedrooms = 1; }
+    if (propertyType === '2 bedroom') { propertyType = 'Flat / Apartment'; if (bedrooms == null) bedrooms = 2; }
+    if (propertyType === 'Self-contained') propertyType = 'Self-Contained';
+    if (propertyType === 'Single room') propertyType = 'Single Room';
+    if (!PROPERTY_TYPES.includes(propertyType)) propertyType = 'Flat / Apartment';
+    if (bedrooms == null && ['Self-Contained','Single Room'].includes(propertyType)) bedrooms = 1;
     const info = db.prepare(`INSERT INTO listings(owner_id,area,type,rent,furnished,description,phone,owner_name,related,status,verified,sample,created_at,updated_at,development_stage,bedrooms,bathrooms,floor_level,parking_spaces,water_supply,electricity,features)
-      VALUES(?,?,?,?,?,?,?,?,?,'pending',?,0,?,?,?,?,?,?,?,?,?,?)`).run(u.id, String(b.area), String(b.type), rent,
+      VALUES(?,?,?,?,?,?,?,?,?,'pending',?,0,?,?,?,?,?,?,?,?,?,?)`).run(u.id, String(b.area), propertyType, rent,
       furnishing, String(b.description || ''), String(b.phone || u.phone),
       String(b.ownerName || u.name), String(b.related || ''), ownerIsVerified(u.id) ? 1 : 0, now(), now(),
-      stage, numOrNull(b.bedrooms), numOrNull(b.bathrooms), String(b.floorLevel || '').slice(0, 40),
+      stage, bedrooms, numOrNull(b.bathrooms), String(b.floorLevel || '').slice(0, 40),
       numOrNull(b.parkingSpaces), String(b.waterSupply || '').slice(0, 60),
       String(b.electricity || '').slice(0, 60), JSON.stringify(features));
     const id = Number(info.lastInsertRowid);
