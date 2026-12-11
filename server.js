@@ -190,7 +190,9 @@ function verificationSummaryFor(row) {
 function publicListing(row, req = null) {
   if (!row) return null;
   const viewer = req ? authUser(req) : null;
-  const contactVisible = (row.status === 'approved' && !!row.verified) ||
+  // Removal requested: listing stays visible as Temporarily Unavailable,
+  // but landlord contact is hidden from tenants until admin decides.
+  const contactVisible = (row.status === 'approved' && !!row.verified && !row.removal_requested_at) ||
     (req && isAdmin(req)) || (viewer && viewer.id === row.owner_id);
   const showVerification = (req && isAdmin(req)) || (viewer && viewer.id === row.owner_id);
   const media = db.prepare('SELECT id,kind,filename,mime,size,category FROM media WHERE listing_id=? AND private=0 ORDER BY id').all(row.id)
@@ -205,7 +207,7 @@ function publicListing(row, req = null) {
     related: row.related, status: row.status, verified: !!row.verified, sample: !!row.sample,
     verificationStatus: showVerification ? verificationStatusFor(row) : null,
     verification: showVerification ? verificationSummaryFor(row) : null,
-    removalRequested: !!row.removal_requested_at, removalReason: row.removal_reason || '', deletedAt: row.deleted_at || null,
+    removalRequested: !!row.removal_requested_at, temporarilyUnavailable: !!row.removal_requested_at, removalReason: row.removal_reason || '', deletedAt: row.deleted_at || null,
     agreementFee: row.agreement_fee || 0,
     fees: { agent: 0, inspection: 0, agreement: row.agreement_fee || 0 }, totalMoveIn: row.rent + (row.agreement_fee || 0),
     media, createdAt: row.created_at, updatedAt: row.updated_at };
@@ -796,6 +798,7 @@ async function handle(req, res) {
     }
     if (sub === 'inspections' && req.method === 'POST') {
       if (!row || row.status !== 'approved') return err(res, 404, 'listing not found');
+      if (row.removal_requested_at) return err(res, 409, 'this property is temporarily unavailable');
       const b = await readBody(req);
       if (!b.name || !b.date) return err(res, 400, 'name and date required');
       const u = authUser(req);

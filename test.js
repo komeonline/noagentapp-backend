@@ -337,6 +337,14 @@ const tinyPng = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString(
     assert.strictEqual(r.status, 200, JSON.stringify(r.json));
     assert.strictEqual(r.json.listing.removalRequested, true);
     assert.strictEqual(r.json.listing.status, 'approved', 'removal request alone does not hide/delete');
+    r = await call('GET', '/api/listings');
+    const unavail = r.json.listings.find(l => l.id === lid);
+    assert.ok(unavail, 'removal-requested listing stays visible');
+    assert.strictEqual(unavail.temporarilyUnavailable, true);
+    assert.strictEqual(unavail.phone, null, 'landlord phone hidden while removal requested');
+    r = await call('POST', `/api/listings/${lid}/inspections`, { name: 'Tenant', date: '2026-12-20' });
+    assert.strictEqual(r.status, 409, 'inspection booking paused while removal requested');
+    console.log('ok temporarily unavailable hides contact + booking');
     r = await call('GET', '/api/admin/listings', undefined, admin);
     assert.strictEqual(r.json.listings.find(l => l.id === lid).removalRequested, true,
       'admin sees removal request');
