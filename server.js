@@ -373,7 +373,8 @@ function listingCard(l){
  if(activeTab==='waiting'&&l.status==='pending')
   actions='<button class="secondary" data-action="approve" data-kind="listings" data-id="'+l.id+'">Approve listing only</button>';
  if(l.removalRequested)
-  actions='<button class="decline-removal" data-action="decline-removal" data-kind="listings" data-id="'+l.id+'">Decline removal</button>';
+  actions='<button class="decline-removal" data-action="decline-removal" data-kind="listings" data-id="'+l.id+'">Decline removal — keep listing</button>'+
+  '<button class="delete" data-action="delete" data-kind="listings" data-id="'+l.id+'">Delete listing</button>';
  var v=l.verification;
  var details='<details><summary>View details</summary><div class="meta" style="margin-top:8px">'+
   'Phone: '+esc(l.phone)+'<br>Description: '+esc(l.description)+
@@ -382,13 +383,13 @@ function listingCard(l){
   (v?'<br>Verification documents:<br>'+mediaLinks(v.documents)+
    '<br>Consent: '+(v.consent?'Yes':'No'):'')+
   '<br><span class="muted">Submitted '+esc(l.createdAt)+'</span></div>'+
-  '<div class="actions"><button class="delete" data-action="delete" data-kind="listings" data-id="'+l.id+'">Delete listing</button></div></details>';
+  (l.removalRequested?'':'<div class="actions"><button class="delete" data-action="delete" data-kind="listings" data-id="'+l.id+'">Delete listing</button></div>')+'</details>';
  return '<article class="card"><strong>#'+l.id+' · '+esc(l.title||l.type)+' · '+esc(l.area)+'</strong>'+
  '<div class="meta">'+money(l.rent)+'/year'+(l.agreementFee?' · Agreement fee: '+money(l.agreementFee)+' · Total move-in: '+money(l.totalMoveIn):'')+' · Owner: '+esc(l.ownerName)+
  ' · <span class="muted">submitted '+esc(String(l.createdAt).slice(0,10))+'</span></div>'+
  '<div class="panels">'+propertyPanel(l)+landlordPanel(l)+'</div>'+removal+
  (actions?'<div class="actions">'+actions+'</div>':'')+
- (activeTab==='needs'||activeTab==='waiting'?rejectMenu(l):'')+details+'</article>';}
+ (!l.removalRequested&&(activeTab==='needs'||activeTab==='waiting')?rejectMenu(l):'')+details+'</article>';}
 function reportCard(r){
  return '<article class="card"><strong>Report #'+r.id+' · Listing #'+r.listing_id+'</strong><div class="meta">'+
  'Reason: '+esc(r.reason)+(r.details?'<br>Details: '+esc(r.details):'')+
@@ -443,7 +444,7 @@ document.addEventListener('click',async function(e){
  var btn=e.target.closest('[data-action]');if(!btn)return;
  var action=btn.dataset.action,kind=btn.dataset.kind,id=btn.dataset.id;
  var confirmText=action==='delete'?'Delete this listing? It will be archived: hidden from the public, but the record is kept for admin.':
-  action==='decline-removal'?'Decline this removal request? The listing will stay as it is.':
+  action==='decline-removal'?'Decline this removal request? The listing stays live for tenants with contact restored.':
   action==='approve-both'?'Approve both the property and the landlord verification?':
   action==='reject-both'?'Reject both the property and the landlord verification?':
   action==='approve'?'Approve this item?':'Reject this item?';
@@ -685,8 +686,9 @@ async function handle(req, res) {
       const id = Number(drm[1]);
       const row = getListing(id);
       if (!row) return err(res, 404, 'listing not found');
-      // Declining only clears the removal request; status/visibility unchanged.
-      db.prepare("UPDATE listings SET removal_requested_at=NULL, removal_reason='', updated_at=? WHERE id=?")
+      // Declining keeps the listing: clear the request and restore a
+      // rejected property to approved so contact/booking return.
+      db.prepare("UPDATE listings SET removal_requested_at=NULL, removal_reason='', status=CASE WHEN status='rejected' THEN 'approved' ELSE status END, updated_at=? WHERE id=?")
         .run(now(), id);
       return send(res, 200, { listing: publicListing(getListing(id), req) });
     }

@@ -358,6 +358,13 @@ const tinyPng = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString(
     assert.strictEqual(r.json.listing.status, 'approved', 'declined listing stays approved');
     r = await call('GET', '/api/listings');
     assert.ok(r.json.listings.some(l => l.id === lid), 'declined listing stays public');
+    // Rejecting then declining removal restores the listing to approved.
+    r = await call('POST', `/api/listings/${lid}/removal-request`, { action: 'removal' }, auth);
+    r = await call('POST', `/api/admin/listings/${lid}/reject`, {}, admin);
+    assert.strictEqual(r.json.listing.status, 'rejected');
+    r = await call('POST', `/api/admin/listings/${lid}/decline-removal`, {}, admin);
+    assert.strictEqual(r.json.listing.status, 'approved', 'decline removal restores rejected listing');
+    assert.strictEqual(r.json.listing.removalRequested, false);
     r = await call('POST', '/api/admin/listings/999999/decline-removal', {}, admin);
     assert.strictEqual(r.status, 404);
     // Landlord can request again after a decline.
