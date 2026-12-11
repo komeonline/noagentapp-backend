@@ -62,7 +62,21 @@ CREATE TABLE IF NOT EXISTS reports(
   if (!cols.includes('removal_requested_at')) db.exec('ALTER TABLE listings ADD COLUMN removal_requested_at TEXT');
   if (!cols.includes('removal_reason')) db.exec("ALTER TABLE listings ADD COLUMN removal_reason TEXT NOT NULL DEFAULT ''");
   if (!cols.includes('deleted_at')) db.exec('ALTER TABLE listings ADD COLUMN deleted_at TEXT');
+  if (!cols.includes('development_stage')) db.exec("ALTER TABLE listings ADD COLUMN development_stage TEXT NOT NULL DEFAULT 'Completed'");
+  if (!cols.includes('bedrooms')) db.exec('ALTER TABLE listings ADD COLUMN bedrooms INTEGER');
+  if (!cols.includes('bathrooms')) db.exec('ALTER TABLE listings ADD COLUMN bathrooms INTEGER');
+  if (!cols.includes('floor_level')) db.exec("ALTER TABLE listings ADD COLUMN floor_level TEXT NOT NULL DEFAULT ''");
+  if (!cols.includes('parking_spaces')) db.exec('ALTER TABLE listings ADD COLUMN parking_spaces INTEGER');
+  if (!cols.includes('water_supply')) db.exec("ALTER TABLE listings ADD COLUMN water_supply TEXT NOT NULL DEFAULT ''");
+  if (!cols.includes('electricity')) db.exec("ALTER TABLE listings ADD COLUMN electricity TEXT NOT NULL DEFAULT ''");
+  if (!cols.includes('features')) db.exec("ALTER TABLE listings ADD COLUMN features TEXT NOT NULL DEFAULT '[]'");
+  const mediaCols = db.prepare('PRAGMA table_info(media)').all().map(c => c.name);
+  if (!mediaCols.includes('category')) db.exec("ALTER TABLE media ADD COLUMN category TEXT NOT NULL DEFAULT ''");
 }
+// Standard photo categories for uniform listings.
+const PHOTO_CATEGORIES = ['Exterior / Front Elevation','Living Room','Kitchen','Dining Area',
+  'Bedrooms','Bathrooms / Toilets','Hallway / Corridor','Balcony / Terrace / Yard',
+  'Parking Area / Garage','Compound / Entrance Gate','Storage / Utility Room','Special Features'];
 // Verified-owner carry-over backfill: an owner with an approved verification
 // is verified for all their listings, including ones created before this fix
 // (e.g. an approved-but-unverified listing with no pending verification).
@@ -160,10 +174,15 @@ function publicListing(row, req = null) {
   const contactVisible = (row.status === 'approved' && !!row.verified) ||
     (req && isAdmin(req)) || (viewer && viewer.id === row.owner_id);
   const showVerification = (req && isAdmin(req)) || (viewer && viewer.id === row.owner_id);
-  const media = db.prepare('SELECT id,kind,filename,mime,size FROM media WHERE listing_id=? AND private=0 ORDER BY id').all(row.id)
+  const media = db.prepare('SELECT id,kind,filename,mime,size,category FROM media WHERE listing_id=? AND private=0 ORDER BY id').all(row.id)
     .map(m => ({ ...m, url: `/api/media/${m.id}`, isMain: m.id === row.main_media_id }));
   return { id: row.id, mainMediaId: row.main_media_id || null, ownerId: row.owner_id, area: row.area, type: row.type, rent: row.rent,
-    furnished: row.furnished, description: row.description, phone: contactVisible ? row.phone : null, ownerName: row.owner_name,
+    furnished: row.furnished, developmentStage: row.development_stage || 'Completed',
+    bedrooms: row.bedrooms, bathrooms: row.bathrooms, floorLevel: row.floor_level || '',
+    parkingSpaces: row.parking_spaces, waterSupply: row.water_supply || '',
+    electricity: row.electricity || '',
+    features: (() => { try { return JSON.parse(row.features || '[]'); } catch { return []; } })(),
+    description: row.description, phone: contactVisible ? row.phone : null, ownerName: row.owner_name,
     related: row.related, status: row.status, verified: !!row.verified, sample: !!row.sample,
     verificationStatus: showVerification ? verificationStatusFor(row) : null,
     verification: showVerification ? verificationSummaryFor(row) : null,
@@ -188,7 +207,7 @@ function publicVerification(row) { // NEVER includes full NIN or its hash
     status: row.status, documents: docs, createdAt: row.created_at, reviewedAt: row.reviewed_at,
     listing: linked ? { id: linked.id, type: linked.type, area: linked.area, status: linked.status, verified: !!linked.verified } : null };
 }
-function saveMedia({ listingId = null, verificationId = null, ownerId = null, kind = 'photo', filename, mime, dataBase64, isPrivate = 0 }) {
+function saveMedia({ listingId = null, verificationId = null, ownerId = null, kind = 'photo', filename, mime, dataBase64, isPrivate = 0, category = '' }) {
   if (!filename || !dataBase64) throw new Error('filename and dataBase64 required');
   const b64 = String(dataBase64).replace(/^data:[^;]+;base64,/, '');
   const buf = Buffer.from(b64, 'base64');
@@ -198,11 +217,12 @@ function saveMedia({ listingId = null, verificationId = null, ownerId = null, ki
   fs.mkdirSync(dir, { recursive: true });
   const filePath = path.join(dir, `${Date.now()}-${crypto.randomBytes(4).toString('hex')}-${safe}`);
   fs.writeFileSync(filePath, buf);
-  const info = db.prepare(`INSERT INTO media(listing_id,verification_id,owner_id,kind,filename,mime,size,file_path,private,created_at)
-    VALUES(?,?,?,?,?,?,?,?,?,?)`).run(listingId, verificationId, ownerId, kind, safe,
-    mime || 'application/octet-stream', buf.length, filePath, isPrivate, now());
+  const safeCategory = PHOTO_CATEGORIES.includes(category) ? category : '';
+  const info = db.prepare(`INSERT INTO media(listing_id,verification_id,owner_id,kind,filename,mime,size,file_path,private,created_at,category)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(listingId, verificationId, ownerId, kind, safe,
+    mime || 'application/octet-stream', buf.length, filePath, isPrivate, now(), safeCategory);
   return { id: Number(info.lastInsertRowid), kind, filename: safe, mime: mime || 'application/octet-stream',
-    size: buf.length, url: `/api/media/${info.lastInsertRowid}` };
+    size: buf.length, category: safeCategory, url: `/api/media/${info.lastInsertRowid}` };
 }
 const ADMIN_HTML = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -279,7 +299,7 @@ async function viewMedia(id){
 }
 function mediaLinks(items){
   if(!items||!items.length)return '<span class="muted">None</span>';
-  return items.map(function(m){return '<a href="#" data-media="'+m.id+'">'+esc(m.kind)+': '+esc(m.filename)+'</a>';}).join('<br>');
+  return items.map(function(m){return '<a href="#" data-media="'+m.id+'">'+esc(m.category||m.kind)+': '+esc(m.filename)+'</a>';}).join('<br>');
 }
 var allListings=[],allReports=[],activeTab='needs',page=1,query='';
 var PAGE_SIZE=20;
@@ -303,7 +323,7 @@ function propertyPanel(l){
  var photos=(l.media||[]).filter(function(m){return m.kind==='photo';}).length;
  var videos=(l.media||[]).filter(function(m){return m.kind==='video';}).length;
  return '<div class="panel"><b>Property</b><span class="'+cls+'" style="font-weight:700">'+label+'</span><br>'+
- '<span class="muted">'+photos+' photo(s) · '+videos+' video(s) · '+esc(l.furnished)+'</span></div>';}
+ '<span class="muted">'+photos+' photo(s) · '+videos+' video(s) · '+esc(l.furnished)+' · '+esc(l.developmentStage||'Completed')+(l.bedrooms!=null?' · '+l.bedrooms+' bed':'')+(l.bathrooms!=null?' · '+l.bathrooms+' bath':'')+'</span></div>';}
 function landlordPanel(l){
  var vs=vsOf(l),v=l.verification;
  var label=vs==='approved'?'✓ Already verified':vs==='pending'?'⏳ Verification waiting':
@@ -503,14 +523,21 @@ async function handle(req, res) {
     const b = await readBody(req);
     const rent = Number(b.rent);
     if (!b.area || !b.type || !rent || rent <= 0) return err(res, 400, 'area, type and positive rent required');
-    const info = db.prepare(`INSERT INTO listings(owner_id,area,type,rent,furnished,description,phone,owner_name,related,status,verified,sample,created_at,updated_at)
-      VALUES(?,?,?,?,?,?,?,?,?,'pending',?,0,?,?)`).run(u.id, String(b.area), String(b.type), rent,
-      String(b.furnished || 'Unfurnished'), String(b.description || ''), String(b.phone || u.phone),
-      String(b.ownerName || u.name), String(b.related || ''), ownerIsVerified(u.id) ? 1 : 0, now(), now());
+    const stage = ['Completed', 'Under Construction'].includes(b.developmentStage) ? b.developmentStage : 'Completed';
+    const furnishing = ['Furnished', 'Unfurnished'].includes(b.furnished) ? b.furnished : 'Unfurnished';
+    const numOrNull = v => { const n = Number(v); return Number.isFinite(n) && n >= 0 && v !== '' && v != null ? Math.round(n) : null; };
+    const features = (Array.isArray(b.features) ? b.features : []).map(f => String(f).slice(0, 60)).slice(0, 30);
+    const info = db.prepare(`INSERT INTO listings(owner_id,area,type,rent,furnished,description,phone,owner_name,related,status,verified,sample,created_at,updated_at,development_stage,bedrooms,bathrooms,floor_level,parking_spaces,water_supply,electricity,features)
+      VALUES(?,?,?,?,?,?,?,?,?,'pending',?,0,?,?,?,?,?,?,?,?,?,?)`).run(u.id, String(b.area), String(b.type), rent,
+      furnishing, String(b.description || ''), String(b.phone || u.phone),
+      String(b.ownerName || u.name), String(b.related || ''), ownerIsVerified(u.id) ? 1 : 0, now(), now(),
+      stage, numOrNull(b.bedrooms), numOrNull(b.bathrooms), String(b.floorLevel || '').slice(0, 40),
+      numOrNull(b.parkingSpaces), String(b.waterSupply || '').slice(0, 60),
+      String(b.electricity || '').slice(0, 60), JSON.stringify(features));
     const id = Number(info.lastInsertRowid);
     const savedMedia = [];
     for (const m of (Array.isArray(b.media) ? b.media : [])) {
-      try { savedMedia.push(saveMedia({ listingId: id, ownerId: u.id, kind: m.kind || 'photo', filename: m.filename, mime: m.mime, dataBase64: m.dataBase64 })); }
+      try { savedMedia.push(saveMedia({ listingId: id, ownerId: u.id, kind: m.kind || 'photo', filename: m.filename, mime: m.mime, dataBase64: m.dataBase64, category: m.category || '' })); }
       catch (e) { return err(res, 400, `media: ${e.message}`); }
     }
     // mainMediaIndex points into the submitted media array; fall back to first photo

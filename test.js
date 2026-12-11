@@ -92,9 +92,12 @@ const tinyPng = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString(
     console.log('ok auth register/login/me');
 
     r = await call('POST', '/api/listings', { area: 'Amukoko', type: 'Self-contained', rent: 320000,
-      description: 'Test house', mainMediaIndex: 1, media: [
-        { kind: 'photo', filename: 'room.png', mime: 'image/png', dataBase64: tinyPng },
-        { kind: 'photo', filename: 'front.png', mime: 'image/png', dataBase64: tinyPng }] }, auth);
+      description: 'Test house', developmentStage: 'Under Construction', furnished: 'Furnished',
+      bedrooms: 2, bathrooms: 2, floorLevel: '1st Floor', parkingSpaces: 1,
+      waterSupply: 'Borehole', electricity: 'Prepaid Meter', features: ['Tiled Floors', 'POP Ceiling'],
+      mainMediaIndex: 1, media: [
+        { kind: 'photo', category: 'Living Room', filename: 'room.png', mime: 'image/png', dataBase64: tinyPng },
+        { kind: 'photo', category: 'Exterior / Front Elevation', filename: 'front.png', mime: 'image/png', dataBase64: tinyPng }] }, auth);
     assert.strictEqual(r.status, 201, JSON.stringify(r.json));
     const lid = r.json.listing.id;
     assert.strictEqual(r.json.listing.status, 'pending');
@@ -102,6 +105,13 @@ const tinyPng = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString(
     assert.strictEqual(r.json.listing.mainMediaId, r.json.listing.media[1].id, 'selected main picture stored');
     assert.strictEqual(r.json.listing.media[1].isMain, true);
     assert.strictEqual(r.json.listing.media[0].isMain, false);
+    assert.strictEqual(r.json.listing.developmentStage, 'Under Construction');
+    assert.strictEqual(r.json.listing.furnished, 'Furnished');
+    assert.strictEqual(r.json.listing.bedrooms, 2);
+    assert.deepStrictEqual(r.json.listing.features, ['Tiled Floors', 'POP Ceiling']);
+    assert.strictEqual(r.json.listing.media[0].category, 'Living Room');
+    assert.strictEqual(r.json.listing.media[1].category, 'Exterior / Front Elevation');
+    console.log('ok uniform fields + photo categories');
     r = await call('PATCH', `/api/listings/${lid}`, { mainMediaId: r.json.listing.media[0].id }, auth);
     assert.strictEqual(r.json.listing.media[0].isMain, true, 'main picture can be changed');
     r = await call('GET', '/api/listings');
