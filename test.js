@@ -256,14 +256,46 @@ const tinyPng = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString(
     assert.strictEqual(r.json.verification.status, 'approved');
     console.log('ok approve both in one click');
 
+    // Inspection negotiation: tenant requests + message, landlord counters
+    // with a date range, tenant confirms a day inside it, both can message
+    // and each can remove it from their own list only.
     r = await call('POST', `/api/listings/${lid}/inspections`,
-      { name: 'Tenant One', phone: '+2348099999999', date: '2026-12-12' }, auth);
-    assert.strictEqual(r.status, 201);
-    r = await call('GET', '/api/inspections/me', undefined, auth);
+      { name: 'Tenant One', phone: '+2348099999999', date: '2026-12-12',
+        message: 'I would like to visit between 9am and 12 noon' }, authNew);
+    assert.strictEqual(r.status, 201, JSON.stringify(r.json));
+    const inspId = r.json.inspection.id;
+    assert.strictEqual(r.json.inspection.status, 'requested');
+    assert.strictEqual(r.json.inspection.messages[0].body,
+      'I would like to visit between 9am and 12 noon');
+    r = await call('GET', '/api/inspections/me', undefined, authNew);
     assert.strictEqual(r.json.inspections.length, 1);
-    r = await call('GET', `/api/listings/${lid}/inspections`, undefined, auth);
-    assert.strictEqual(r.json.inspections.length, 1);
-    console.log('ok inspections');
+    r = await call('GET', '/api/inspections/landlord', undefined, auth);
+    assert.strictEqual(r.json.inspections.length, 1, 'landlord sees request');
+    r = await call('POST', `/api/inspections/${inspId}/respond`,
+      { action: 'counter', start: '2026-12-14', end: '2026-12-16',
+        message: 'Any day between 14 and 16 December' }, auth);
+    assert.strictEqual(r.json.inspection.status, 'countered');
+    r = await call('POST', `/api/inspections/${inspId}/confirm`,
+      { date: '2026-12-20' }, authNew);
+    assert.strictEqual(r.status, 400, 'confirm outside range rejected');
+    r = await call('POST', `/api/inspections/${inspId}/confirm`,
+      { date: '2026-12-15', message: 'How do I get there from the Island?' }, authNew);
+    assert.strictEqual(r.json.inspection.status, 'confirmed');
+    assert.strictEqual(r.json.inspection.confirmedDate, '2026-12-15');
+    r = await call('POST', `/api/inspections/${inspId}/message`,
+      { body: 'Take a bus to Ajegunle, then ask for the street.' }, auth);
+    assert.ok(r.json.inspection.messages.length >= 4, 'thread grows both sides');
+    r = await call('POST', `/api/inspections/${inspId}/remove-from-list`, {}, authNew);
+    assert.strictEqual(r.status, 200);
+    r = await call('GET', '/api/inspections/me', undefined, authNew);
+    assert.strictEqual(r.json.inspections.length, 0, 'removed from tenant list');
+    r = await call('GET', '/api/inspections/landlord', undefined, auth);
+    assert.strictEqual(r.json.inspections.length, 1, 'landlord list unaffected');
+    r = await call('POST', `/api/inspections/${inspId}/remove-from-list`, {}, auth);
+    assert.strictEqual(r.status, 200);
+    r = await call('GET', '/api/inspections/landlord', undefined, auth);
+    assert.strictEqual(r.json.inspections.length, 0, 'removed from landlord list');
+    console.log('ok inspection negotiation + remove from my list');
 
     r = await call('POST', `/api/listings/${lid}/reports`, { reason: 'Wrong rent', details: 'test' });
     assert.strictEqual(r.status, 201);

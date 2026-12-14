@@ -49,6 +49,9 @@ CREATE TABLE IF NOT EXISTS inspections(
   id INTEGER PRIMARY KEY AUTOINCREMENT, listing_id INTEGER NOT NULL REFERENCES listings(id),
   user_id INTEGER, name TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '', date TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'requested', created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS inspection_messages(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, inspection_id INTEGER NOT NULL REFERENCES inspections(id),
+  sender_id INTEGER, sender_role TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS reports(
   id INTEGER PRIMARY KEY AUTOINCREMENT, listing_id INTEGER NOT NULL REFERENCES listings(id),
   user_id INTEGER, reason TEXT NOT NULL, details TEXT NOT NULL DEFAULT '',
@@ -73,6 +76,12 @@ CREATE TABLE IF NOT EXISTS reports(
   if (!cols.includes('agreement_fee')) db.exec('ALTER TABLE listings ADD COLUMN agreement_fee INTEGER NOT NULL DEFAULT 0');
   const mediaCols = db.prepare('PRAGMA table_info(media)').all().map(c => c.name);
   if (!mediaCols.includes('category')) db.exec("ALTER TABLE media ADD COLUMN category TEXT NOT NULL DEFAULT ''");
+  const inspCols = db.prepare('PRAGMA table_info(inspections)').all().map(c => c.name);
+  if (!inspCols.includes('counter_start')) db.exec('ALTER TABLE inspections ADD COLUMN counter_start TEXT');
+  if (!inspCols.includes('counter_end')) db.exec('ALTER TABLE inspections ADD COLUMN counter_end TEXT');
+  if (!inspCols.includes('confirmed_date')) db.exec('ALTER TABLE inspections ADD COLUMN confirmed_date TEXT');
+  if (!inspCols.includes('tenant_hidden')) db.exec('ALTER TABLE inspections ADD COLUMN tenant_hidden INTEGER NOT NULL DEFAULT 0');
+  if (!inspCols.includes('landlord_hidden')) db.exec('ALTER TABLE inspections ADD COLUMN landlord_hidden INTEGER NOT NULL DEFAULT 0');
 }
 // Standard photo categories for uniform listings.
 const PHOTO_CATEGORIES = ['Exterior / Front Elevation','Living Room','Kitchen','Dining Area',
@@ -476,6 +485,27 @@ function archiveListing(id) {
     .run(now(), now(), id);
 }
 
+// ---- inspections: negotiation + message thread ----
+function inspectionView(row) {
+  const listing = getListing(row.listing_id);
+  const messages = db.prepare(
+    'SELECT sender_role AS role, body, created_at AS createdAt FROM inspection_messages WHERE inspection_id=? ORDER BY id')
+    .all(row.id);
+  return { id: row.id, listingId: row.listing_id, tenantName: row.name, tenantPhone: row.phone,
+    requestedDate: row.date, status: row.status, counterStart: row.counter_start,
+    counterEnd: row.counter_end, confirmedDate: row.confirmed_date,
+    area: listing ? listing.area : '', type: listing ? listing.type : '',
+    title: listing ? listingTitle(listing) : '', ownerName: listing ? listing.owner_name : '',
+    messages, createdAt: row.created_at };
+}
+function addInspectionMessage(inspectionId, senderId, role, body) {
+  const text = String(body || '').trim().slice(0, 1000);
+  if (!text) return;
+  db.prepare('INSERT INTO inspection_messages(inspection_id,sender_id,sender_role,body,created_at) VALUES(?,?,?,?,?)')
+    .run(inspectionId, senderId || null, role, text, now());
+}
+const validDate = d => /^\d{4}-\d{2}-\d{2}$/.test(String(d || ''));
+
 // ---- routes ----
 async function handle(req, res) {
   const url = new URL(req.url, 'http://x');
@@ -646,12 +676,75 @@ async function handle(req, res) {
     return send(res, 200, { verifications: rows.map(publicVerification) });
   }
 
-  // Inspections (mine)
+  // Inspections: tenant list, landlord list, negotiation actions.
   if (p === '/api/inspections/me' && req.method === 'GET') {
     const u = authUser(req); if (!u) return err(res, 401, 'login required');
-    const rows = db.prepare(`SELECT i.*, l.area, l.type FROM inspections i JOIN listings l ON l.id=i.listing_id
-      WHERE i.user_id=? ORDER BY i.id DESC`).all(u.id);
-    return send(res, 200, { inspections: rows });
+    const rows = db.prepare(
+      'SELECT * FROM inspections WHERE user_id=? AND tenant_hidden=0 ORDER BY id DESC').all(u.id);
+    return send(res, 200, { inspections: rows.map(inspectionView) });
+  }
+  if (p === '/api/inspections/landlord' && req.method === 'GET') {
+    const u = authUser(req); if (!u) return err(res, 401, 'login required');
+    const rows = db.prepare(`SELECT i.* FROM inspections i JOIN listings l ON l.id=i.listing_id
+      WHERE l.owner_id=? AND i.landlord_hidden=0 ORDER BY i.id DESC`).all(u.id);
+    return send(res, 200, { inspections: rows.map(inspectionView) });
+  }
+  {
+    const im = p.match(/^\/api\/inspections\/(\d+)\/(respond|confirm|message|remove-from-list)$/);
+    if (im && req.method === 'POST') {
+      const u = authUser(req); if (!u) return err(res, 401, 'login required');
+      const row = db.prepare('SELECT * FROM inspections WHERE id=?').get(Number(im[1]));
+      if (!row) return err(res, 404, 'inspection not found');
+      const listing = getListing(row.listing_id);
+      const isTenant = row.user_id === u.id;
+      const isLandlord = listing && listing.owner_id === u.id;
+      if (!isTenant && !isLandlord) return err(res, 403, 'not your inspection');
+      const action = im[2];
+      const b = await readBody(req);
+      if (action === 'remove-from-list') {
+        // Each side tidies only their own list; the other side's record stays.
+        if (isTenant) db.prepare('UPDATE inspections SET tenant_hidden=1 WHERE id=?').run(row.id);
+        if (isLandlord) db.prepare('UPDATE inspections SET landlord_hidden=1 WHERE id=?').run(row.id);
+        return send(res, 200, { removed: true });
+      }
+      if (action === 'message') {
+        if (!String(b.body || '').trim()) return err(res, 400, 'message required');
+        addInspectionMessage(row.id, u.id, isLandlord ? 'landlord' : 'tenant', b.body);
+        // A new message brings the thread back to the other side's list.
+        db.prepare(isLandlord
+          ? 'UPDATE inspections SET tenant_hidden=0 WHERE id=?'
+          : 'UPDATE inspections SET landlord_hidden=0 WHERE id=?').run(row.id);
+        return send(res, 200, { inspection: inspectionView(db.prepare('SELECT * FROM inspections WHERE id=?').get(row.id)) });
+      }
+      if (action === 'respond') {
+        if (!isLandlord) return err(res, 403, 'only the landlord can respond');
+        if (b.action === 'accept') {
+          db.prepare("UPDATE inspections SET status='confirmed', confirmed_date=date, tenant_hidden=0 WHERE id=?").run(row.id);
+          addInspectionMessage(row.id, u.id, 'landlord', b.message || ('Inspection confirmed for ' + row.date + '.'));
+        } else if (b.action === 'counter') {
+          const start = String(b.start || ''), end = String(b.end || b.start || '');
+          if (!validDate(start) || !validDate(end) || end < start)
+            return err(res, 400, 'valid suggested date or date range required');
+          db.prepare("UPDATE inspections SET status='countered', counter_start=?, counter_end=?, tenant_hidden=0 WHERE id=?")
+            .run(start, end, row.id);
+          addInspectionMessage(row.id, u.id, 'landlord',
+            b.message || (start === end ? ('Please come on ' + start + ' instead.')
+              : ('Please come any day between ' + start + ' and ' + end + '.')));
+        } else return err(res, 400, 'action must be accept or counter');
+        return send(res, 200, { inspection: inspectionView(db.prepare('SELECT * FROM inspections WHERE id=?').get(row.id)) });
+      }
+      if (action === 'confirm') {
+        if (!isTenant) return err(res, 403, 'only the tenant can confirm');
+        const date = String(b.date || '');
+        if (!validDate(date)) return err(res, 400, 'valid date required');
+        if (row.status === 'countered' && (date < row.counter_start || date > row.counter_end))
+          return err(res, 400, 'choose a day within the landlord\'s suggested range');
+        db.prepare("UPDATE inspections SET status='confirmed', confirmed_date=?, landlord_hidden=0 WHERE id=?")
+          .run(date, row.id);
+        addInspectionMessage(row.id, u.id, 'tenant', b.message || ('Confirmed — I will come on ' + date + '.'));
+        return send(res, 200, { inspection: inspectionView(db.prepare('SELECT * FROM inspections WHERE id=?').get(row.id)) });
+      }
+    }
   }
 
   // Admin
@@ -803,10 +896,15 @@ async function handle(req, res) {
       if (row.removal_requested_at) return err(res, 409, 'this property is temporarily unavailable');
       const b = await readBody(req);
       if (!b.name || !b.date) return err(res, 400, 'name and date required');
+      if (!validDate(b.date)) return err(res, 400, 'valid date required');
       const u = authUser(req);
+      if (!u) return err(res, 401, 'login required to book an inspection');
+      if (row.owner_id === u.id) return err(res, 400, 'you cannot book an inspection for your own house');
       const info = db.prepare('INSERT INTO inspections(listing_id,user_id,name,phone,date,created_at) VALUES(?,?,?,?,?,?)')
-        .run(id, u ? u.id : null, String(b.name), String(b.phone || ''), String(b.date), now());
-      return send(res, 201, { inspection: db.prepare('SELECT * FROM inspections WHERE id=?').get(Number(info.lastInsertRowid)) });
+        .run(id, u.id, String(b.name), String(b.phone || ''), String(b.date), now());
+      const inspId = Number(info.lastInsertRowid);
+      addInspectionMessage(inspId, u.id, 'tenant', b.message);
+      return send(res, 201, { inspection: inspectionView(db.prepare('SELECT * FROM inspections WHERE id=?').get(inspId)) });
     }
     if (sub === 'inspections' && req.method === 'GET') {
       const u = authUser(req);
