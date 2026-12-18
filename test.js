@@ -419,6 +419,132 @@ const tinyPng = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString(
       'rented record kept for admin');
     console.log('ok landlord removal request + mark rented');
 
+    // ---- Payments (TEST MODE) ----
+    r = await call('POST', '/api/auth/register', { name: 'Pay Landlord', phone: '+2348033333333', password: 'secret123' });
+    const payLandlord = { Authorization: 'Bearer ' + r.json.token };
+    const payLandlordId = r.json.user.id;
+    r = await call('POST', '/api/listings', { area: 'Ajegunle', type: 'Flat / Apartment', bedrooms: 2,
+      rent: 500000, agreementFee: 50000, description: 'Payment test house',
+      scoutName: 'Scout Sam', scoutPhone: '+2348044444444' }, payLandlord);
+    assert.strictEqual(r.status, 201, JSON.stringify(r.json));
+    const payLid = r.json.listing.id;
+    r = await call('POST', '/api/verifications', { listingId: payLid, fullName: 'Pay Landlord', nin: NIN,
+      phoneConfirmed: true, consent: true, documents: [] }, payLandlord);
+    assert.strictEqual(r.status, 201);
+    r = await call('POST', `/api/admin/listings/${payLid}/approve-both`, {}, admin);
+    assert.strictEqual(r.json.listing.verified, true);
+    r = await call('GET', '/api/admin/payments', undefined, admin);
+    assert.strictEqual(r.json.testMode, true);
+    const bonus = r.json.scoutBonuses.find(b => b.listing_id === payLid);
+    assert.ok(bonus && bonus.amount === 2000 && bonus.scout_name === 'Scout Sam',
+      'scout bonus 2000 recorded on verified+approved scout listing');
+    console.log('ok scout bonus recorded');
+
+    r = await call('POST', '/api/auth/register', { name: 'Pay Tenant', phone: '+2348055555555', password: 'secret123' });
+    const payTenant = { Authorization: 'Bearer ' + r.json.token };
+    r = await call('POST', '/api/payments', { listingId: payLid }, payLandlord);
+    assert.strictEqual(r.status, 400, 'landlord cannot pay own house');
+    r = await call('POST', '/api/payments', { listingId: payLid }, payTenant);
+    assert.strictEqual(r.status, 201, JSON.stringify(r.json));
+    let pay = r.json.payment;
+    assert.strictEqual(pay.status, 'awaiting_payment');
+    assert.strictEqual(pay.testMode, true);
+    assert.strictEqual(pay.tenantTotal, 580000, 'tenant pays rent+agreement+30000');
+    assert.strictEqual(pay.landlordShare, 490000, 'landlord 88% rent + agreement');
+    assert.strictEqual(pay.platformShare, 90000, 'NoAgentApp 12% rent + 30000');
+    r = await call('POST', `/api/payments/${pay.id}/test-checkout`, {}, payTenant);
+    assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+    pay = r.json.payment;
+    assert.strictEqual(pay.status, 'paid_held');
+    assert.ok(pay.paidAt && pay.releaseAt, 'paid + auto-release dates set');
+    assert.ok(pay.agreementText.includes('TENANCY AGREEMENT') && pay.agreementText.includes('TEST MODE'));
+    assert.ok(pay.receiptText.includes('TOTAL PAID: ₦580,000'));
+    r = await call('POST', '/api/payments', { listingId: payLid }, otherAuth);
+    assert.strictEqual(r.status, 409, 'second payment blocked while held');
+    r = await call('GET', '/api/payments/landlord', undefined, payLandlord);
+    assert.strictEqual(r.json.payments.length, 1, 'landlord sees payment');
+    assert.ok(r.json.payments[0].agreementText.includes('Pay Tenant'), 'landlord sees agreement');
+    console.log('ok payment maths + held + agreement/receipt');
+
+    // Dispute freezes auto-release even after day 5; admin refunds.
+    r = await call('POST', `/api/payments/${pay.id}/key-handed-over`, {}, payLandlord);
+    assert.strictEqual(r.json.payment.status, 'key_handed_over');
+    r = await call('POST', `/api/payments/${pay.id}/dispute`, { reason: 'No keys given' }, payTenant);
+    assert.strictEqual(r.json.payment.status, 'disputed');
+    {
+      const { DatabaseSync } = require('node:sqlite');
+      const tdb2 = new DatabaseSync(env.DB_PATH);
+      tdb2.prepare("UPDATE payments SET release_at='2020-01-01T00:00:00.000Z' WHERE id=?").run(pay.id);
+      tdb2.close();
+    }
+    r = await call('GET', '/api/payments/me', undefined, payTenant);
+    assert.strictEqual(r.json.payments[0].status, 'disputed', 'dispute freezes auto-release past day 5');
+    r = await call('POST', `/api/admin/payments/${pay.id}/decide`, { decision: 'refund' }, admin);
+    assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+    assert.strictEqual(r.json.payment.status, 'refunded');
+    assert.strictEqual(r.json.payment.refundAmount, 480000, 'tenant refunded total minus 20% of rent');
+    assert.strictEqual(r.json.payment.refundLandlordCharge, 50000);
+    assert.strictEqual(r.json.payment.refundPlatformCharge, 50000);
+    console.log('ok dispute freeze + admin refund maths');
+
+    // Happy path: pay again, bank details, tenant confirms keys, payout
+    // waits for bank-name match, admin confirms, payout ready.
+    r = await call('POST', '/api/payments', { listingId: payLid }, payTenant);
+    assert.strictEqual(r.status, 201, 'listing payable again after refund');
+    pay = r.json.payment;
+    r = await call('POST', `/api/payments/${pay.id}/test-checkout`, {}, payTenant);
+    assert.strictEqual(r.json.payment.status, 'paid_held');
+    r = await call('POST', '/api/payments/bank-details',
+      { bankName: 'Test Bank', accountNumber: '0123456789', accountName: 'Pay Landlord' }, payLandlord);
+    assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+    assert.strictEqual(r.json.bankDetails.nameMatchConfirmed, false, 'match not confirmed yet');
+    r = await call('POST', `/api/payments/${pay.id}/key-handed-over`, {}, payLandlord);
+    assert.strictEqual(r.json.payment.status, 'key_handed_over');
+    r = await call('POST', `/api/payments/${pay.id}/confirm-keys`, {}, payTenant);
+    assert.strictEqual(r.json.payment.status, 'released');
+    assert.ok(r.json.payment.tenantAckAt, 'tenant acknowledgement recorded');
+    r = await call('GET', '/api/payments/landlord', undefined, payLandlord);
+    let lp = r.json.payments.find(x => x.id === pay.id);
+    assert.strictEqual(lp.payout.amount, 490000);
+    assert.strictEqual(lp.payout.status, 'awaiting_bank_match', 'payout gated on bank name match');
+    r = await call('POST', `/api/admin/landlords/${payLandlordId}/bank-match`, { confirmed: true }, admin);
+    assert.strictEqual(r.json.nameMatchConfirmed, true);
+    r = await call('GET', '/api/payments/landlord', undefined, payLandlord);
+    lp = r.json.payments.find(x => x.id === pay.id);
+    assert.strictEqual(lp.payout.status, 'ready_test_recorded', 'payout ready after match (test record)');
+    assert.strictEqual(lp.bankNameMatchConfirmed, true);
+    r = await call('GET', '/api/listings');
+    assert.ok(!r.json.listings.some(l => l.id === payLid), 'released listing marked rented/hidden');
+    console.log('ok key handover + confirm + bank-match payout gate');
+
+    // Auto-release after 5 days with no dispute.
+    r = await call('POST', '/api/listings', { area: 'Amukoko', type: 'Self-Contained', rent: 120000,
+      description: 'Auto-release house' }, payLandlord);
+    const autoLid = r.json.listing.id;
+    assert.strictEqual(r.json.listing.verified, true, 'verified owner carry-over');
+    r = await call('POST', `/api/admin/listings/${autoLid}/approve`, {}, admin);
+    assert.strictEqual(r.json.listing.status, 'approved');
+    r = await call('POST', '/api/payments', { listingId: autoLid }, payTenant);
+    assert.strictEqual(r.json.payment.tenantTotal, 150000);
+    assert.strictEqual(r.json.payment.landlordShare, 105600);
+    assert.strictEqual(r.json.payment.platformShare, 44400);
+    const autoPayId = r.json.payment.id;
+    r = await call('POST', `/api/payments/${autoPayId}/test-checkout`, {}, payTenant);
+    assert.strictEqual(r.json.payment.status, 'paid_held');
+    r = await call('GET', '/api/payments/me', undefined, payTenant);
+    assert.strictEqual(r.json.payments.find(x => x.id === autoPayId).status, 'paid_held',
+      'not auto-released before day 5');
+    {
+      const { DatabaseSync } = require('node:sqlite');
+      const tdb3 = new DatabaseSync(env.DB_PATH);
+      tdb3.prepare("UPDATE payments SET release_at='2020-01-01T00:00:00.000Z' WHERE id=?").run(autoPayId);
+      tdb3.close();
+    }
+    r = await call('GET', '/api/payments/me', undefined, payTenant);
+    assert.strictEqual(r.json.payments.find(x => x.id === autoPayId).status, 'released',
+      'auto-released after day 5 with no dispute');
+    console.log('ok auto-release timing');
+
     srv.kill();
     await new Promise(r2 => setTimeout(r2, 300));
     const dbBytes = fs.readFileSync(path.join(tmp, 'test.db')).toString('latin1');

@@ -56,6 +56,39 @@ CREATE TABLE IF NOT EXISTS reports(
   id INTEGER PRIMARY KEY AUTOINCREMENT, listing_id INTEGER NOT NULL REFERENCES listings(id),
   user_id INTEGER, reason TEXT NOT NULL, details TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL);
+-- Payments (TEST MODE: fake payments only, no live money, no gateway keys).
+-- Amounts are computed server-side and stored as exact flat split amounts
+-- per deal; a fixed percentage split at the gateway would pay wrong amounts.
+CREATE TABLE IF NOT EXISTS payments(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, listing_id INTEGER NOT NULL REFERENCES listings(id),
+  tenant_id INTEGER NOT NULL REFERENCES users(id), landlord_id INTEGER REFERENCES users(id),
+  reference TEXT NOT NULL UNIQUE, status TEXT NOT NULL DEFAULT 'awaiting_payment',
+  rent INTEGER NOT NULL, agreement_fee INTEGER NOT NULL DEFAULT 0,
+  tenant_platform_fee INTEGER NOT NULL DEFAULT 30000, tenant_total INTEGER NOT NULL,
+  landlord_share INTEGER NOT NULL, platform_share INTEGER NOT NULL,
+  refund_amount INTEGER, refund_landlord_charge INTEGER, refund_platform_charge INTEGER,
+  dispute_reason TEXT NOT NULL DEFAULT '', test_mode INTEGER NOT NULL DEFAULT 1,
+  paid_at TEXT, release_at TEXT, key_handed_over_at TEXT, tenant_ack_at TEXT,
+  released_at TEXT, refunded_at TEXT, agreement_text TEXT NOT NULL DEFAULT '',
+  receipt_text TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS payment_events(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, payment_id INTEGER NOT NULL REFERENCES payments(id),
+  event TEXT NOT NULL, actor TEXT NOT NULL DEFAULT '', amount INTEGER,
+  note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS landlord_bank_details(
+  user_id INTEGER PRIMARY KEY REFERENCES users(id), bank_name TEXT NOT NULL DEFAULT '',
+  account_number TEXT NOT NULL DEFAULT '', account_name TEXT NOT NULL DEFAULT '',
+  name_match_confirmed INTEGER NOT NULL DEFAULT 0, confirmed_at TEXT, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS payouts(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, payment_id INTEGER NOT NULL UNIQUE REFERENCES payments(id),
+  landlord_id INTEGER REFERENCES users(id), amount INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'awaiting_bank_match', test_mode INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL, paid_at TEXT);
+CREATE TABLE IF NOT EXISTS scout_bonuses(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, listing_id INTEGER NOT NULL UNIQUE REFERENCES listings(id),
+  scout_name TEXT NOT NULL DEFAULT '', scout_phone TEXT NOT NULL DEFAULT '',
+  amount INTEGER NOT NULL DEFAULT 2000, status TEXT NOT NULL DEFAULT 'recorded',
+  created_at TEXT NOT NULL);
 `);
 
 // migration: main (hero) photo selection
@@ -74,6 +107,8 @@ CREATE TABLE IF NOT EXISTS reports(
   if (!cols.includes('electricity')) db.exec("ALTER TABLE listings ADD COLUMN electricity TEXT NOT NULL DEFAULT ''");
   if (!cols.includes('features')) db.exec("ALTER TABLE listings ADD COLUMN features TEXT NOT NULL DEFAULT '[]'");
   if (!cols.includes('agreement_fee')) db.exec('ALTER TABLE listings ADD COLUMN agreement_fee INTEGER NOT NULL DEFAULT 0');
+  if (!cols.includes('scout_name')) db.exec("ALTER TABLE listings ADD COLUMN scout_name TEXT NOT NULL DEFAULT ''");
+  if (!cols.includes('scout_phone')) db.exec("ALTER TABLE listings ADD COLUMN scout_phone TEXT NOT NULL DEFAULT ''");
   const mediaCols = db.prepare('PRAGMA table_info(media)').all().map(c => c.name);
   if (!mediaCols.includes('category')) db.exec("ALTER TABLE media ADD COLUMN category TEXT NOT NULL DEFAULT ''");
   const inspCols = db.prepare('PRAGMA table_info(inspections)').all().map(c => c.name);
@@ -300,6 +335,7 @@ details{margin-top:12px}summary{cursor:pointer;font-weight:700;color:#14532d}
 <button data-tab="waiting">Waiting on landlord <span id="count-waiting">0</span></button>
 <button data-tab="all">All listings <span id="count-all">0</span></button>
 <button data-tab="reports">Reports <span id="count-reports">0</span></button>
+<button data-tab="payments">Payments (TEST) <span id="count-payments">0</span></button>
 </div>
 <input id="search" type="search" placeholder="Search name, phone, area, or listing #…">
 <div id="queue"></div>
@@ -332,7 +368,7 @@ function mediaLinks(items){
   if(!items||!items.length)return '<span class="muted">None</span>';
   return items.map(function(m){return '<a href="#" data-media="'+m.id+'">'+esc(m.category||m.kind)+': '+esc(m.filename)+'</a>';}).join('<br>');
 }
-var allListings=[],allReports=[],activeTab='needs',page=1,query='';
+var allListings=[],allReports=[],allPayments=[],allBonuses=[],allBanks=[],activeTab='needs',page=1,query='';
 var PAGE_SIZE=20;
 function vsOf(l){return l.verificationStatus||(l.verified?'approved':'not submitted');}
 function isNeeds(l){return !l.sample&&l.status!=='deleted'&&(vsOf(l)==='pending'||(l.status==='pending'&&l.verified)||l.removalRequested);}
@@ -342,8 +378,9 @@ function tabItems(){
  if(activeTab==='needs')items=allListings.filter(isNeeds).sort(function(a,b){return String(a.createdAt).localeCompare(String(b.createdAt));});
  else if(activeTab==='waiting')items=allListings.filter(isWaiting).sort(function(a,b){return String(a.createdAt).localeCompare(String(b.createdAt));});
  else if(activeTab==='all')items=allListings.slice();
+ else if(activeTab==='payments')items=allPayments.slice();
  else items=allReports.filter(function(r){return r.status==='open';});
- if(query&&activeTab!=='reports'){
+ if(query&&activeTab!=='reports'&&activeTab!=='payments'){
   var q=query.toLowerCase();
   items=items.filter(function(l){return ('#'+l.id+' '+l.ownerName+' '+l.phone+' '+l.area+' '+l.type).toLowerCase().indexOf(q)>-1;});
  }
@@ -399,6 +436,33 @@ function listingCard(l){
  '<div class="panels">'+propertyPanel(l)+landlordPanel(l)+'</div>'+removal+
  (actions?'<div class="actions">'+actions+'</div>':'')+
  (!l.removalRequested&&(activeTab==='needs'||activeTab==='waiting')?rejectMenu(l):'')+details+'</article>';}
+function paymentCard(pay){
+ var label={'awaiting_payment':'⏳ Awaiting payment','paid_held':'🔒 Paid — held','key_handed_over':'🔑 Key handed over, waiting for tenant','released':'✅ Released to landlord','disputed':'⚠️ DISPUTED — auto-release frozen','refunded':'↩️ Refunded'}[pay.status]||pay.status;
+ var actions='';
+ if(pay.status==='disputed')actions='<div class="actions"><button data-action="decide-release" data-id="'+pay.id+'">Decide: release to landlord</button><button class="reject" data-action="decide-refund" data-id="'+pay.id+'">Decide: refund tenant</button></div>';
+ var payout=pay.payout?'<br>Payout: '+money(pay.payout.amount)+' · '+esc(pay.payout.status)+(pay.bankNameMatchConfirmed?' · bank name match ✓':' · bank name match NOT confirmed'):'';
+ var refund=pay.status==='refunded'?'<br>Refund to tenant: '+money(pay.refundAmount)+' (charge '+money((pay.refundLandlordCharge||0)+(pay.refundPlatformCharge||0))+': landlord '+money(pay.refundLandlordCharge)+', NoAgentApp '+money(pay.refundPlatformCharge)+')':'';
+ return '<article class="card"><strong>Payment #'+pay.id+' · '+esc(pay.reference)+' · TEST MODE</strong>'+
+ '<div class="meta">'+esc(pay.title)+' · '+esc(pay.area)+' (listing #'+pay.listingId+')<br>'+
+ 'Tenant: '+esc(pay.tenantName)+' · Landlord: '+esc(pay.landlordName)+'<br>'+
+ '<b>'+esc(label)+'</b>'+(pay.disputeReason?'<br>Dispute: '+esc(pay.disputeReason):'')+'<br>'+
+ 'Rent '+money(pay.rent)+' + agreement '+money(pay.agreementFee)+' + tenant fee '+money(pay.tenantPlatformFee)+' = <b>'+money(pay.tenantTotal)+'</b><br>'+
+ 'Landlord share '+money(pay.landlordShare)+' · NoAgentApp share '+money(pay.platformShare)+payout+refund+
+ (pay.releaseAt&&['paid_held','key_handed_over'].indexOf(pay.status)>-1?'<br>Auto-release: '+esc(String(pay.releaseAt).slice(0,10)):'')+
+ '</div>'+actions+'</article>';}
+function bankCard(b){
+ return '<article class="card"><strong>Landlord bank details — '+esc(b.userName)+'</strong><div class="meta">'+
+ esc(b.bankName)+' · '+esc(b.accountNumber)+'<br>Account name: <b>'+esc(b.accountName)+'</b><br>'+
+ 'Verified ID name: <b>'+esc(b.verifiedName||'(no approved verification)')+'</b><br>'+
+ (b.nameMatchConfirmed?'<span class="ok" style="font-weight:700">✓ Name match confirmed — payout can be ready</span>':
+ '<span class="err" style="font-weight:700">Name match NOT confirmed — payout stays waiting</span>')+'</div>'+
+ '<div class="actions">'+(b.nameMatchConfirmed?
+ '<button class="secondary" data-action="bank-unmatch" data-id="'+b.userId+'">Undo match confirmation</button>':
+ '<button data-action="bank-match" data-id="'+b.userId+'">Confirm account name matches verified ID</button>')+'</div></article>';}
+function bonusCard(b){
+ return '<article class="card"><strong>Scout bonus '+money(b.amount)+' · '+esc(b.status)+'</strong><div class="meta">'+
+ 'Scout: '+esc(b.scout_name)+' '+esc(b.scout_phone)+' · Listing #'+b.listing_id+' '+esc(b.type)+' · '+esc(b.area)+
+ '<br><span class="muted">Recorded '+esc(String(b.created_at).slice(0,10))+'</span></div></article>';}
 function reportCard(r){
  return '<article class="card"><strong>Report #'+r.id+' · Listing #'+r.listing_id+'</strong><div class="meta">'+
  'Reason: '+esc(r.reason)+(r.details?'<br>Details: '+esc(r.details):'')+
@@ -408,16 +472,18 @@ function render(){
  document.getElementById('count-waiting').textContent=allListings.filter(isWaiting).length;
  document.getElementById('count-all').textContent=allListings.length;
  document.getElementById('count-reports').textContent=allReports.filter(function(r){return r.status==='open';}).length;
+ document.getElementById('count-payments').textContent=allPayments.filter(function(p){return p.status==='disputed';}).length;
  document.querySelectorAll('#tabs button').forEach(function(b){b.classList.toggle('active',b.dataset.tab===activeTab);});
  var items=tabItems();
  var pages=Math.max(1,Math.ceil(items.length/PAGE_SIZE));
  if(page>pages)page=pages;
  var slice=items.slice((page-1)*PAGE_SIZE,page*PAGE_SIZE);
  var empty=activeTab==='needs'?'Nothing needs action. 🎉':activeTab==='waiting'?'Nobody is waiting on landlord verification.':
-  activeTab==='reports'?'No open reports.':'No listings.';
- document.getElementById('queue').innerHTML=slice.length?
-  slice.map(function(x){return activeTab==='reports'?reportCard(x):listingCard(x);}).join(''):
-  '<p class="muted">'+empty+'</p>';
+  activeTab==='reports'?'No open reports.':activeTab==='payments'?'No payments yet. TEST MODE — no real money.':'No listings.';
+ var extra=activeTab==='payments'?(allBanks.map(bankCard).join('')+allBonuses.map(bonusCard).join('')):'';
+ document.getElementById('queue').innerHTML=(slice.length?
+  slice.map(function(x){return activeTab==='reports'?reportCard(x):activeTab==='payments'?paymentCard(x):listingCard(x);}).join(''):
+  '<p class="muted">'+empty+'</p>')+extra;
  document.getElementById('page-info').textContent=items.length?('Page '+page+' of '+pages+' · '+items.length+' item(s), oldest first'):'';
  document.getElementById('prev-page').disabled=page<=1;
  document.getElementById('next-page').disabled=page>=pages;}
@@ -427,8 +493,8 @@ async function load(){
  else{localStorage.removeItem('noagent_admin_token');sessionStorage.setItem('noagent_admin_token',token());}
  setStatus('Loading…');
  try{
-  var results=await Promise.all([api('/api/admin/listings'),api('/api/admin/reports')]);
-  allListings=results[0].listings||[];allReports=results[1].reports||[];
+  var results=await Promise.all([api('/api/admin/listings'),api('/api/admin/reports'),api('/api/admin/payments')]);
+  allListings=results[0].listings||[];allReports=results[1].reports||[];allPayments=results[2].payments||[];allBonuses=results[2].scoutBonuses||[];allBanks=results[2].bankDetails||[];
   render();setStatus('Connected. Review queue loaded.','ok');
  }catch(e){setStatus(e.message,'err');}}
 document.getElementById('connect').addEventListener('click',load);
@@ -446,13 +512,17 @@ rememberInput.addEventListener('change',function(){
 document.getElementById('clear').addEventListener('click',function(){
  localStorage.removeItem('noagent_admin_token');sessionStorage.removeItem('noagent_admin_token');
  tokenInput.value='';rememberInput.checked=false;
- allListings=[];allReports=[];render();setStatus('Token cleared from this device.');});
+ allListings=[];allReports=[];allPayments=[];allBonuses=[];allBanks=[];render();setStatus('Token cleared from this device.');});
 document.addEventListener('click',async function(e){
  var media=e.target.closest('[data-media]');
  if(media){e.preventDefault();viewMedia(media.dataset.media);return;}
  var btn=e.target.closest('[data-action]');if(!btn)return;
  var action=btn.dataset.action,kind=btn.dataset.kind,id=btn.dataset.id;
- var confirmText=action==='delete'?'Delete this listing? It will be archived: hidden from the public, but the record is kept for admin.':
+ var confirmText=action==='decide-release'?'Release the held rent to the landlord? (TEST MODE)':
+  action==='decide-refund'?'Refund the tenant minus the 20%-of-rent charge? (TEST MODE)':
+  action==='bank-match'?'Confirm this bank account name matches the landlord verified ID name? Payouts can then be marked ready.':
+  action==='bank-unmatch'?'Undo the bank name match confirmation? Payouts go back to waiting.':
+  action==='delete'?'Delete this listing? It will be archived: hidden from the public, but the record is kept for admin.':
   action==='decline-removal'?'Decline this removal request? The listing stays live for tenants with contact restored.':
   action==='approve-both'?'Approve both the property and the landlord verification?':
   action==='reject-both'?'Reject both the property and the landlord verification?':
@@ -460,7 +530,11 @@ document.addEventListener('click',async function(e){
  if(!confirm(confirmText))return;
  btn.disabled=true;setStatus(action==='delete'?'Archiving…':'Saving…');
  try{
-  if(action==='delete')await api('/api/admin/listings/'+id,{method:'DELETE'});
+  if(action==='decide-release')await api('/api/admin/payments/'+id+'/decide',{method:'POST',body:JSON.stringify({decision:'release'})});
+  else if(action==='decide-refund')await api('/api/admin/payments/'+id+'/decide',{method:'POST',body:JSON.stringify({decision:'refund'})});
+  else if(action==='bank-match')await api('/api/admin/landlords/'+id+'/bank-match',{method:'POST',body:JSON.stringify({confirmed:true})});
+  else if(action==='bank-unmatch')await api('/api/admin/landlords/'+id+'/bank-match',{method:'POST',body:JSON.stringify({confirmed:false})});
+  else if(action==='delete')await api('/api/admin/listings/'+id,{method:'DELETE'});
   else if(action==='decline-removal')await api('/api/admin/listings/'+id+'/decline-removal',{method:'POST',body:'{}'});
   else if(action==='approve-both')await api('/api/admin/listings/'+id+'/approve-both',{method:'POST',body:'{}'});
   else if(action==='reject-both'){
@@ -505,6 +579,158 @@ function addInspectionMessage(inspectionId, senderId, role, body) {
     .run(inspectionId, senderId || null, role, text, now());
 }
 const validDate = d => /^\d{4}-\d{2}-\d{2}$/.test(String(d || ''));
+
+// ---- payments (TEST MODE) ----
+// Agreed rules (18 Dec 2026): tenant pays rent + agreement fee + ₦30,000 in
+// one full payment, compulsory through the app. NoAgentApp keeps 12% of rent
+// (deducted from landlord) + the flat ₦30,000. Held until tenant confirms
+// keys + agreement, or auto-release 5 days after payment; a dispute before
+// release freezes auto-release until admin decides. Refund before release:
+// 20% of rent charge (10% landlord / 10% NoAgentApp), balance to tenant.
+const TENANT_PLATFORM_FEE = 30000;
+const AUTO_RELEASE_MS = 5 * 24 * 60 * 60 * 1000;
+const naira = n => '₦' + Number(n || 0).toLocaleString('en-NG');
+function paymentAmounts(rent, agreementFee) {
+  rent = Math.round(Number(rent) || 0); agreementFee = Math.max(0, Math.round(Number(agreementFee) || 0));
+  const platformFromRent = Math.round(rent * 0.12);
+  return { rent, agreementFee, tenantPlatformFee: TENANT_PLATFORM_FEE,
+    tenantTotal: rent + agreementFee + TENANT_PLATFORM_FEE,
+    landlordShare: (rent - platformFromRent) + agreementFee,
+    platformShare: platformFromRent + TENANT_PLATFORM_FEE };
+}
+function paymentEvent(paymentId, event, actor, amount, note) {
+  db.prepare('INSERT INTO payment_events(payment_id,event,actor,amount,note,created_at) VALUES(?,?,?,?,?,?)')
+    .run(paymentId, event, actor || '', amount == null ? null : amount, note || '', now());
+}
+const getPayment = id => db.prepare('SELECT * FROM payments WHERE id=?').get(id);
+const userName = id => { const u = id && db.prepare('SELECT name FROM users WHERE id=?').get(id); return u ? u.name : ''; };
+function bankDetailsFor(userId) {
+  return userId ? db.prepare('SELECT * FROM landlord_bank_details WHERE user_id=?').get(userId) || null : null;
+}
+function payoutFor(paymentId) {
+  return db.prepare('SELECT * FROM payouts WHERE payment_id=?').get(paymentId) || null;
+}
+function paymentView(row, viewer) {
+  if (!row) return null;
+  const listing = getListing(row.listing_id);
+  const bank = bankDetailsFor(row.landlord_id);
+  const payout = payoutFor(row.id);
+  const isParty = viewer && (viewer.id === row.tenant_id || viewer.id === row.landlord_id);
+  return { id: row.id, listingId: row.listing_id, reference: row.reference, status: row.status,
+    testMode: !!row.test_mode,
+    title: listing ? listingTitle(listing) : '', area: listing ? listing.area : '',
+    tenantId: row.tenant_id, landlordId: row.landlord_id,
+    tenantName: userName(row.tenant_id), landlordName: listing ? listing.owner_name : userName(row.landlord_id),
+    rent: row.rent, agreementFee: row.agreement_fee, tenantPlatformFee: row.tenant_platform_fee,
+    tenantTotal: row.tenant_total, landlordShare: row.landlord_share, platformShare: row.platform_share,
+    refundAmount: row.refund_amount, refundLandlordCharge: row.refund_landlord_charge,
+    refundPlatformCharge: row.refund_platform_charge, disputeReason: row.dispute_reason || '',
+    paidAt: row.paid_at, releaseAt: row.release_at, keyHandedOverAt: row.key_handed_over_at,
+    tenantAckAt: row.tenant_ack_at, releasedAt: row.released_at, refundedAt: row.refunded_at,
+    agreementText: isParty ? row.agreement_text : '', receiptText: isParty ? row.receipt_text : '',
+    bankNameMatchConfirmed: !!(bank && bank.name_match_confirmed),
+    payout: payout ? { id: payout.id, amount: payout.amount, status: payout.status,
+      testMode: !!payout.test_mode, createdAt: payout.created_at } : null,
+    createdAt: row.created_at, updatedAt: row.updated_at };
+}
+function generateDocuments(row) {
+  const listing = getListing(row.listing_id);
+  const tenant = userName(row.tenant_id);
+  const landlord = listing ? listing.owner_name : userName(row.landlord_id);
+  const place = listing ? `${listingTitle(listing)} in ${listing.area}, Ajeromi-Ifelodun, Lagos` : 'the property';
+  const agreement = [
+    'TENANCY AGREEMENT (TEST MODE — sample only, not a legal document yet)',
+    '', `Landlord: ${landlord}`, `Tenant: ${tenant}`, `Property: ${place}`,
+    `Rent: ${naira(row.rent)} per year`, `Agreement fee: ${naira(row.agreement_fee)} (one-off)`,
+    `NoAgentApp tenant fee: ${naira(row.tenant_platform_fee)} (one-off)`,
+    `Total paid through NoAgentApp: ${naira(row.tenant_total)}`,
+    `Payment reference: ${row.reference}`, `Date paid: ${String(row.paid_at || '').slice(0, 10)}`,
+    '', 'The landlord lets the property above to the tenant for one year from the date',
+    'the keys are handed over, on the rent stated above. The tenant confirms receipt',
+    'of the keys and acceptance of this agreement in the NoAgentApp app; the held',
+    'rent is then released to the landlord. If the tenant does not confirm within',
+    '5 days of payment and raises no dispute, the rent is released automatically.',
+    'A refund before release attracts a 20%-of-rent inconvenience charge',
+    '(10% to the landlord, 10% to NoAgentApp).',
+    '', 'TEST MODE: no real money moved. Final wording to be checked by a lawyer before launch.',
+  ].join('\n');
+  const receipt = [
+    'NoAgentApp PAYMENT RECEIPT (TEST MODE — no real money moved)',
+    '', `Reference: ${row.reference}`, `Tenant: ${tenant}`, `Landlord: ${landlord}`,
+    `Property: ${place}`, `Date: ${String(row.paid_at || '').slice(0, 10)}`, '',
+    `Rent: ${naira(row.rent)}`, `Agreement fee: ${naira(row.agreement_fee)}`,
+    `NoAgentApp tenant fee: ${naira(row.tenant_platform_fee)}`,
+    `TOTAL PAID: ${naira(row.tenant_total)}`, '',
+    'Status: held safely until you confirm you have received the keys and',
+    'signed the agreement, or 5 days after payment if you raise no dispute.',
+  ].join('\n');
+  return { agreement, receipt };
+}
+// Webhook-shaped confirmation: the real Paystack webhook will call this same
+// handler later (after signature check). Never mark paid from the phone alone.
+function confirmPayment(reference, amount, channel) {
+  const row = db.prepare('SELECT * FROM payments WHERE reference=?').get(String(reference || ''));
+  if (!row) return { error: 'payment reference not found', code: 404 };
+  if (row.status !== 'awaiting_payment') return { payment: row, duplicate: true };
+  if (Math.round(Number(amount)) !== row.tenant_total)
+    return { error: `amount mismatch: expected ${row.tenant_total}`, code: 400 };
+  const paidAt = now();
+  const releaseAt = new Date(Date.now() + AUTO_RELEASE_MS).toISOString();
+  db.prepare("UPDATE payments SET status='paid_held', paid_at=?, release_at=?, updated_at=? WHERE id=?")
+    .run(paidAt, releaseAt, paidAt, row.id);
+  const fresh = getPayment(row.id);
+  const docs = generateDocuments(fresh);
+  db.prepare('UPDATE payments SET agreement_text=?, receipt_text=? WHERE id=?')
+    .run(docs.agreement, docs.receipt, row.id);
+  paymentEvent(row.id, 'paid_held', channel || 'test-webhook', row.tenant_total,
+    'TEST payment confirmed; money held until key confirmation or 5 days');
+  return { payment: getPayment(row.id) };
+}
+function releasePayment(row, actor, note) {
+  const at = now();
+  db.prepare("UPDATE payments SET status='released', released_at=?, updated_at=? WHERE id=?").run(at, at, row.id);
+  db.prepare("UPDATE listings SET status='rented', updated_at=? WHERE id=? AND status='approved' AND sample=0").run(at, row.listing_id);
+  if (!payoutFor(row.id)) {
+    const bank = bankDetailsFor(row.landlord_id);
+    const ready = !!(bank && bank.name_match_confirmed);
+    db.prepare('INSERT INTO payouts(payment_id,landlord_id,amount,status,test_mode,created_at) VALUES(?,?,?,?,1,?)')
+      .run(row.id, row.landlord_id, row.landlord_share,
+        ready ? 'ready_test_recorded' : 'awaiting_bank_match', at);
+  }
+  paymentEvent(row.id, 'released', actor, row.landlord_share,
+    note || 'Released to landlord (TEST MODE: payout recorded, not sent)');
+  return getPayment(row.id);
+}
+function refundPayment(row, actor, note) {
+  const charge = Math.round(row.rent * 0.20);
+  const landlordCharge = Math.round(row.rent * 0.10);
+  const platformCharge = charge - landlordCharge;
+  const refundAmount = row.tenant_total - charge;
+  const at = now();
+  db.prepare(`UPDATE payments SET status='refunded', refund_amount=?, refund_landlord_charge=?,
+    refund_platform_charge=?, refunded_at=?, updated_at=? WHERE id=?`)
+    .run(refundAmount, landlordCharge, platformCharge, at, at, row.id);
+  db.prepare("UPDATE listings SET status='approved', updated_at=? WHERE id=? AND status='rented'").run(at, row.listing_id);
+  paymentEvent(row.id, 'refunded', actor, refundAmount,
+    note || `Refund minus 20% of rent charge (${naira(landlordCharge)} landlord, ${naira(platformCharge)} NoAgentApp). TEST MODE: recorded, not sent.`);
+  return getPayment(row.id);
+}
+// Auto-release sweep: runs on payment reads. Disputed payments are frozen.
+function sweepAutoRelease() {
+  const due = db.prepare(`SELECT * FROM payments WHERE status IN ('paid_held','key_handed_over')
+    AND release_at IS NOT NULL AND release_at<=?`).all(now());
+  for (const row of due) releasePayment(row, 'system', 'Auto-released 5 days after payment; no dispute raised (TEST MODE)');
+  return due.length;
+}
+// Scout bonus: ₦2,000 recorded once a scout-sourced listing's landlord and
+// property are verified + approved. One bonus per listing, ever.
+function maybeCreateScoutBonus(listing) {
+  if (!listing || !listing.scout_name && !listing.scout_phone) return null;
+  if (!listing.verified || listing.status !== 'approved' || listing.sample) return null;
+  const info = db.prepare(`INSERT OR IGNORE INTO scout_bonuses(listing_id,scout_name,scout_phone,amount,status,created_at)
+    VALUES(?,?,?,2000,'recorded',?)`).run(listing.id, listing.scout_name || '', listing.scout_phone || '', now());
+  return info.changes ? listing.id : null;
+}
 
 // ---- routes ----
 async function handle(req, res) {
@@ -590,14 +816,15 @@ async function handle(req, res) {
     if (propertyType === 'Single room') propertyType = 'Single Room';
     if (!PROPERTY_TYPES.includes(propertyType)) propertyType = 'Flat / Apartment';
     if (bedrooms == null && ['Self-Contained','Single Room'].includes(propertyType)) bedrooms = 1;
-    const info = db.prepare(`INSERT INTO listings(owner_id,area,type,rent,furnished,description,phone,owner_name,related,status,verified,sample,created_at,updated_at,development_stage,bedrooms,bathrooms,floor_level,parking_spaces,water_supply,electricity,features,agreement_fee)
-      VALUES(?,?,?,?,?,?,?,?,?,'pending',?,0,?,?,?,?,?,?,?,?,?,?,?)`).run(u.id, String(b.area), propertyType, rent,
+    const info = db.prepare(`INSERT INTO listings(owner_id,area,type,rent,furnished,description,phone,owner_name,related,status,verified,sample,created_at,updated_at,development_stage,bedrooms,bathrooms,floor_level,parking_spaces,water_supply,electricity,features,agreement_fee,scout_name,scout_phone)
+      VALUES(?,?,?,?,?,?,?,?,?,'pending',?,0,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(u.id, String(b.area), propertyType, rent,
       furnishing, String(b.description || ''), String(b.phone || u.phone),
       String(b.ownerName || u.name), String(b.related || ''), ownerIsVerified(u.id) ? 1 : 0, now(), now(),
       stage, bedrooms, numOrNull(b.bathrooms), String(b.floorLevel || '').slice(0, 40),
       numOrNull(b.parkingSpaces), String(b.waterSupply || '').slice(0, 60),
       String(b.electricity || '').slice(0, 60), JSON.stringify(features),
-      Math.max(0, Math.round(Number(b.agreementFee) || 0)));
+      Math.max(0, Math.round(Number(b.agreementFee) || 0)),
+      String(b.scoutName || '').slice(0, 80), String(b.scoutPhone || '').slice(0, 30));
     const id = Number(info.lastInsertRowid);
     const savedMedia = [];
     for (const m of (Array.isArray(b.media) ? b.media : [])) {
@@ -747,6 +974,125 @@ async function handle(req, res) {
     }
   }
 
+  // Payments (TEST MODE: fake payments only; no gateway keys, no live money)
+  if (p === '/api/payments' && req.method === 'POST') {
+    const u = authUser(req); if (!u) return err(res, 401, 'login required to pay rent');
+    const b = await readBody(req);
+    const listing = getListing(Number(b.listingId));
+    if (!listing || listing.status !== 'approved') return err(res, 404, 'listing not available for payment');
+    if (!listing.verified) return err(res, 409, 'landlord is not verified yet; rent cannot be paid for this house');
+    if (listing.removal_requested_at) return err(res, 409, 'this property is temporarily unavailable');
+    if (listing.owner_id === u.id) return err(res, 400, 'you cannot pay rent for your own house');
+    const active = listing.sample ? null : db.prepare(`SELECT id FROM payments WHERE listing_id=?
+      AND status IN ('paid_held','key_handed_over','disputed','released') LIMIT 1`).get(listing.id);
+    if (active) return err(res, 409, 'this house already has a rent payment in progress or completed');
+    const a = paymentAmounts(listing.rent, listing.agreement_fee);
+    const reference = 'TEST-' + Date.now().toString(36).toUpperCase() + '-' +
+      crypto.randomBytes(3).toString('hex').toUpperCase();
+    const info = db.prepare(`INSERT INTO payments(listing_id,tenant_id,landlord_id,reference,status,
+      rent,agreement_fee,tenant_platform_fee,tenant_total,landlord_share,platform_share,test_mode,created_at,updated_at)
+      VALUES(?,?,?,?,'awaiting_payment',?,?,?,?,?,?,1,?,?)`)
+      .run(listing.id, u.id, listing.owner_id, reference, a.rent, a.agreementFee,
+        a.tenantPlatformFee, a.tenantTotal, a.landlordShare, a.platformShare, now(), now());
+    const row = getPayment(Number(info.lastInsertRowid));
+    paymentEvent(row.id, 'awaiting_payment', 'tenant', row.tenant_total, 'TEST checkout created');
+    return send(res, 201, { payment: paymentView(row, u), testMode: true,
+      message: 'TEST MODE: no real money will move.' });
+  }
+  if (p === '/api/payments/me' && req.method === 'GET') {
+    const u = authUser(req); if (!u) return err(res, 401, 'login required');
+    sweepAutoRelease();
+    const rows = db.prepare('SELECT * FROM payments WHERE tenant_id=? ORDER BY id DESC').all(u.id);
+    return send(res, 200, { payments: rows.map(r => paymentView(r, u)), testMode: true });
+  }
+  if (p === '/api/payments/landlord' && req.method === 'GET') {
+    const u = authUser(req); if (!u) return err(res, 401, 'login required');
+    sweepAutoRelease();
+    const rows = db.prepare('SELECT * FROM payments WHERE landlord_id=? ORDER BY id DESC').all(u.id);
+    const bank = bankDetailsFor(u.id);
+    return send(res, 200, { payments: rows.map(r => paymentView(r, u)), testMode: true,
+      bankDetails: bank ? { bankName: bank.bank_name, accountNumber: bank.account_number,
+        accountName: bank.account_name, nameMatchConfirmed: !!bank.name_match_confirmed } : null });
+  }
+  if (p === '/api/payments/bank-details' && req.method === 'POST') {
+    const u = authUser(req); if (!u) return err(res, 401, 'login required');
+    const b = await readBody(req);
+    const bankName = String(b.bankName || '').trim().slice(0, 60);
+    const accountNumber = String(b.accountNumber || '').replace(/\D/g, '').slice(0, 20);
+    const accountName = String(b.accountName || '').trim().slice(0, 100);
+    if (!bankName || accountNumber.length < 10 || !accountName)
+      return err(res, 400, 'bank name, 10-digit account number and account name required');
+    // Changing bank details resets the name-match confirmation: admin must
+    // confirm the new account name matches the verified ID name.
+    db.prepare(`INSERT INTO landlord_bank_details(user_id,bank_name,account_number,account_name,name_match_confirmed,confirmed_at,updated_at)
+      VALUES(?,?,?,?,0,NULL,?) ON CONFLICT(user_id) DO UPDATE SET bank_name=excluded.bank_name,
+      account_number=excluded.account_number, account_name=excluded.account_name,
+      name_match_confirmed=0, confirmed_at=NULL, updated_at=excluded.updated_at`)
+      .run(u.id, bankName, accountNumber, accountName, now());
+    db.prepare("UPDATE payouts SET status='awaiting_bank_match' WHERE landlord_id=? AND status='ready_test_recorded'").run(u.id);
+    const bank = bankDetailsFor(u.id);
+    return send(res, 200, { bankDetails: { bankName: bank.bank_name, accountNumber: bank.account_number,
+      accountName: bank.account_name, nameMatchConfirmed: !!bank.name_match_confirmed },
+      message: 'Saved. NoAgentApp admin must confirm the account name matches your verified ID before payout is ready.' });
+  }
+  {
+    const pm = p.match(/^\/api\/payments\/(\d+)(\/(test-checkout|key-handed-over|confirm-keys|dispute|cancel-refund))?$/);
+    if (pm) {
+      const u = authUser(req); if (!u) return err(res, 401, 'login required');
+      sweepAutoRelease();
+      const row = getPayment(Number(pm[1]));
+      if (!row) return err(res, 404, 'payment not found');
+      const isTenant = row.tenant_id === u.id, isLandlord = row.landlord_id === u.id;
+      if (!isTenant && !isLandlord) return err(res, 403, 'not your payment');
+      const action = pm[3];
+      if (!action && req.method === 'GET') return send(res, 200, { payment: paymentView(row, u), testMode: true });
+      if (req.method !== 'POST') return err(res, 404, 'route not found');
+      const b = await readBody(req);
+      if (action === 'test-checkout') {
+        if (!isTenant) return err(res, 403, 'only the tenant can pay');
+        // Simulates the payment partner confirming by webhook. TEST ONLY.
+        const out = confirmPayment(row.reference, row.tenant_total, 'test-checkout');
+        if (out.error) return err(res, out.code || 400, out.error);
+        return send(res, 200, { payment: paymentView(out.payment, u), testMode: true,
+          message: 'TEST payment confirmed. No real money moved. Rent is held until key confirmation or 5 days.' });
+      }
+      if (action === 'key-handed-over') {
+        if (!isLandlord) return err(res, 403, 'only the landlord can confirm key handover');
+        if (row.status !== 'paid_held') return err(res, 409, 'keys can only be handed over while rent is held');
+        db.prepare("UPDATE payments SET status='key_handed_over', key_handed_over_at=?, updated_at=? WHERE id=?")
+          .run(now(), now(), row.id);
+        paymentEvent(row.id, 'key_handed_over', 'landlord', null, 'Landlord says key handed over');
+        return send(res, 200, { payment: paymentView(getPayment(row.id), u), testMode: true });
+      }
+      if (action === 'confirm-keys') {
+        if (!isTenant) return err(res, 403, 'only the tenant can confirm key receipt');
+        if (!['paid_held', 'key_handed_over'].includes(row.status))
+          return err(res, 409, 'this payment cannot be confirmed now');
+        db.prepare('UPDATE payments SET tenant_ack_at=?, updated_at=? WHERE id=?').run(now(), now(), row.id);
+        const released = releasePayment(getPayment(row.id), 'tenant',
+          'Tenant confirmed: I have received the keys and signed the agreement (TEST MODE payout recorded)');
+        return send(res, 200, { payment: paymentView(released, u), testMode: true });
+      }
+      if (action === 'dispute') {
+        if (!isTenant) return err(res, 403, 'only the tenant can open a dispute');
+        if (!['paid_held', 'key_handed_over'].includes(row.status))
+          return err(res, 409, 'a dispute can only be opened before the rent is released');
+        const reason = String(b.reason || 'Tenant dispute').trim().slice(0, 500);
+        db.prepare("UPDATE payments SET status='disputed', dispute_reason=?, updated_at=? WHERE id=?")
+          .run(reason, now(), row.id);
+        paymentEvent(row.id, 'disputed', 'tenant', null, reason + ' — auto-release frozen until admin decides');
+        return send(res, 200, { payment: paymentView(getPayment(row.id), u), testMode: true });
+      }
+      if (action === 'cancel-refund') {
+        if (!isTenant) return err(res, 403, 'only the tenant can cancel for a refund');
+        if (!['paid_held', 'key_handed_over'].includes(row.status))
+          return err(res, 409, 'this payment cannot be refunded now');
+        const refunded = refundPayment(row, 'tenant');
+        return send(res, 200, { payment: paymentView(refunded, u), testMode: true });
+      }
+    }
+  }
+
   // Admin
   if (seg[0] === 'api' && seg[1] === 'admin') {
     if (!ADMIN_TOKEN) return err(res, 503, 'ADMIN_TOKEN not configured on server');
@@ -765,6 +1111,56 @@ async function handle(req, res) {
     }
     if (p === '/api/admin/reports' && req.method === 'GET') {
       return send(res, 200, { reports: db.prepare('SELECT * FROM reports ORDER BY id DESC').all() });
+    }
+    if (p === '/api/admin/payments' && req.method === 'GET') {
+      sweepAutoRelease();
+      const rows = db.prepare('SELECT * FROM payments ORDER BY id DESC').all();
+      const bonuses = db.prepare(`SELECT sb.*, l.area, l.type FROM scout_bonuses sb
+        JOIN listings l ON l.id=sb.listing_id ORDER BY sb.id DESC`).all();
+      const banks = db.prepare(`SELECT b.*, u.name AS user_name FROM landlord_bank_details b
+        JOIN users u ON u.id=b.user_id ORDER BY b.updated_at DESC`).all()
+        .map(b => ({ userId: b.user_id, userName: b.user_name, bankName: b.bank_name,
+          accountNumber: b.account_number, accountName: b.account_name,
+          nameMatchConfirmed: !!b.name_match_confirmed,
+          verifiedName: (() => { const v = db.prepare(
+            "SELECT full_name FROM verifications WHERE user_id=? AND status='approved' ORDER BY id DESC LIMIT 1").get(b.user_id);
+            return v ? v.full_name : ''; })() }));
+      return send(res, 200, { testMode: true,
+        payments: rows.map(r => paymentView(r, { id: -1 })),
+        scoutBonuses: bonuses, bankDetails: banks });
+    }
+    {
+      const pdm = p.match(/^\/api\/admin\/payments\/(\d+)\/decide$/);
+      if (pdm && req.method === 'POST') {
+        const row = getPayment(Number(pdm[1]));
+        if (!row) return err(res, 404, 'payment not found');
+        if (row.status !== 'disputed') return err(res, 409, 'only a disputed payment needs an admin decision');
+        const b = await readBody(req);
+        if (b.decision === 'release') {
+          const out = releasePayment(row, 'admin', 'Admin decided dispute: release to landlord (TEST MODE)');
+          return send(res, 200, { payment: paymentView(out, { id: -1 }), testMode: true });
+        }
+        if (b.decision === 'refund') {
+          const out = refundPayment(row, 'admin', 'Admin decided dispute: refund tenant minus 20% of rent charge (TEST MODE)');
+          return send(res, 200, { payment: paymentView(out, { id: -1 }), testMode: true });
+        }
+        return err(res, 400, "decision must be 'release' or 'refund'");
+      }
+      const bmm = p.match(/^\/api\/admin\/landlords\/(\d+)\/bank-match$/);
+      if (bmm && req.method === 'POST') {
+        const userId = Number(bmm[1]);
+        const bank = bankDetailsFor(userId);
+        if (!bank) return err(res, 404, 'landlord has not saved bank details');
+        const b = await readBody(req);
+        const confirmed = b.confirmed !== false;
+        db.prepare('UPDATE landlord_bank_details SET name_match_confirmed=?, confirmed_at=?, updated_at=? WHERE user_id=?')
+          .run(confirmed ? 1 : 0, confirmed ? now() : null, now(), userId);
+        if (confirmed)
+          db.prepare("UPDATE payouts SET status='ready_test_recorded' WHERE landlord_id=? AND status='awaiting_bank_match'").run(userId);
+        else
+          db.prepare("UPDATE payouts SET status='awaiting_bank_match' WHERE landlord_id=? AND status='ready_test_recorded'").run(userId);
+        return send(res, 200, { userId, nameMatchConfirmed: confirmed, testMode: true });
+      }
     }
     const dm = p.match(/^\/api\/admin\/listings\/(\d+)$/);
     if (dm && req.method === 'DELETE') {
@@ -801,6 +1197,7 @@ async function handle(req, res) {
         db.prepare("UPDATE listings SET verified=1, updated_at=? WHERE owner_id=? AND sample=0 AND status!='deleted'")
           .run(now(), existing.owner_id);
       }
+      maybeCreateScoutBonus(getListing(id));
       return send(res, 200, { listing: publicListing(getListing(id), req),
         verification: v ? publicVerification(db.prepare('SELECT * FROM verifications WHERE id=?').get(v.id)) : null });
     }
@@ -813,6 +1210,7 @@ async function handle(req, res) {
         if (!existing) return err(res, 404, 'listing not found');
         if (existing.status === 'deleted') return err(res, 409, 'listing is archived/deleted');
         db.prepare('UPDATE listings SET status=?, updated_at=? WHERE id=?').run(status, now(), id);
+        if (action === 'approve') maybeCreateScoutBonus(getListing(id));
         return send(res, 200, { listing: publicListing(getListing(id), req) });
       }
       const v = db.prepare('SELECT * FROM verifications WHERE id=?').get(id);
@@ -824,6 +1222,8 @@ async function handle(req, res) {
         // Verified owner: carry over to every current listing of this owner.
         db.prepare("UPDATE listings SET verified=1, updated_at=? WHERE owner_id=? AND sample=0 AND status!='deleted'")
           .run(now(), v.user_id);
+        for (const l of db.prepare("SELECT * FROM listings WHERE owner_id=? AND status='approved'").all(v.user_id))
+          maybeCreateScoutBonus(l);
       } else if (listingId && !ownerIsVerified(v.user_id)) {
         db.prepare('UPDATE listings SET verified=0, updated_at=? WHERE id=?').run(now(), listingId);
       }
